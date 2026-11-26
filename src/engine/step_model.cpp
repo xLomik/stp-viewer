@@ -91,10 +91,26 @@ void appendUnique(std::vector<Vec3>* out, const Vec3& p, double tol) {
 
 namespace {
 
+// Lo que comparten el constructor principal y los que mallan una pieza
+// repetida aparte (ver emitPlaced): superficies ya leidas y mallas locales.
+struct SharedCaches {
+    std::unordered_map<int, std::shared_ptr<const ParamSurface>> surfaces;
+    std::unordered_map<int, std::shared_ptr<const Mesh>> groups;   // por grupo de representaciones
+    std::unordered_map<int, std::shared_ptr<const Mesh>> mapped;   // por representacion de MAPPED_ITEM
+};
+
 class Builder {
 public:
     Builder(const StepFile& file, Mesh* mesh, double quality, int budgetMs)
-        : F(file), M(*mesh), m_quality(quality > 0 ? quality : 0.0015), m_budget(budgetMs) {}
+        : F(file), M(*mesh), m_quality(quality > 0 ? quality : 0.0015), m_budget(budgetMs),
+          m_shared(std::make_shared<SharedCaches>()) {}
+
+    // Constructor para mallar una pieza en sus coordenadas locales con la
+    // misma tolerancia y el mismo plazo que el principal.
+    Builder(const Builder& parent, Mesh* mesh)
+        : F(parent.F), M(*mesh), m_quality(parent.m_quality), m_modelSize(parent.m_modelSize),
+          m_tol(parent.m_tol), m_weldTol(parent.m_weldTol), m_budget(parent.m_budget),
+          m_shared(parent.m_shared) {}
 
     bool run(std::string* error, LoadStats* stats);
 
@@ -112,6 +128,7 @@ private:
     int m_instances = 0;
     Budget m_budget;
     bool m_truncated = false;
+    std::shared_ptr<SharedCaches> m_shared;
 
     // Se consulta una vez por cara y por instancia: basta para cortar a tiempo
     // sin encarecer los bucles internos.
@@ -135,6 +152,9 @@ private:
     void estimateSize();
     void collectInstances();
     void emitGroup(const std::vector<int>& group, const Mat4& xf);
+    void emitPlaced(const std::vector<int>& group, const Mat4& xf);
+    void emitMapped(const Entity* rep, const Mat4& xf, int depth);
+    void appendTransformed(const Mesh& local, const Mat4& xf);
     void emitRepresentation(const Entity* rep, const Mat4& xf, int depth);
     void emitItem(const Entity* item, const Mat4& xf, int depth);
     void buildShell(const Entity* shell, const Mat4& xf);
@@ -161,7 +181,6 @@ private:
                            bool flipped);
 
     // Superficies libres (freeform.h).
-    std::unordered_map<int, std::shared_ptr<const ParamSurface>> m_paramCache;
     const Entity* basisSurface(const Entity* surf) const;
     bool readBSplineSurface(const Entity* surf, NurbsSurface* out) const;
     bool sweptCurveOf(const Entity* curve, SweptCurve* out) const;
@@ -394,12 +413,16 @@ void Builder::collectInstances() {
         // Dos representaciones de la misma pieza raiz se dibujan una vez.
         if (rootGroups.insert(groupOf(*it).front()).second) pending.push_back({*it, Mat4::identity(), 0});
     }
+    // Primero las colocaciones; despues se malla, una vez por pieza repetida.
+    std::vector<std::pair<int, Mat4>> placements;
+    std::unordered_map<int, int> uses;
     int guard = 0;
     while (!pending.empty() && guard++ < kMaxInstances && !outOfTime()) {
         const Pending cur = pending.back();
         pending.pop_back();
         const std::vector<int> group = groupOf(cur.rep);
-        emitGroup(group, cur.xf);
+        placements.emplace_back(group.front(), cur.xf);
+        ++uses[group.front()];
         if (cur.depth >= kMaxDepth) continue;
         for (auto member = group.rbegin(); member != group.rend(); ++member) {
             const auto it = children.find(*member);
@@ -407,6 +430,15 @@ void Builder::collectInstances() {
             for (auto link = it->second.rbegin(); link != it->second.rend(); ++link) {
                 pending.push_back({link->child, cur.xf * link->xf, cur.depth + 1});
             }
+        }
+    }
+    for (const auto& placement : placements) {
+        if (outOfTime()) break;
+        const std::vector<int>& group = groupOf(placement.first);
+        if (uses[placement.first] > 1) {
+            emitPlaced(group, placement.second);
+        } else {
+            emitGroup(group, placement.second);
         }
     }
 
@@ -440,6 +472,76 @@ void Builder::emitGroup(const std::vector<int>& group, const Mat4& xf) {
             emitItem(res(item), xf, 0);
         }
     }
+}
+
+// Una pieza que aparece varias veces se malla una sola vez en sus coordenadas
+// y cada copia es la misma malla movida con su matriz.
+void Builder::emitPlaced(const std::vector<int>& group, const Mat4& xf) {
+    const int key = group.front();
+    auto it = m_shared->groups.find(key);
+    if (it == m_shared->groups.end()) {
+        auto local = std::make_shared<Mesh>();
+        Builder sub(*this, local.get());
+        sub.emitGroup(group, Mat4::identity());
+        if (sub.m_truncated) m_truncated = true;
+        it = m_shared->groups.emplace(key, std::move(local)).first;
+    }
+    appendTransformed(*it->second, xf);
+}
+
+void Builder::emitMapped(const Entity* rep, const Mat4& xf, int depth) {
+    if (!rep || depth > kMaxDepth || ++m_instances > kMaxInstances) return;
+    auto it = m_shared->mapped.find(rep->id);
+    if (it == m_shared->mapped.end()) {
+        auto local = std::make_shared<Mesh>();
+        Builder sub(*this, local.get());
+        sub.emitRepresentation(rep, Mat4::identity(), depth);
+        if (sub.m_truncated) m_truncated = true;
+        it = m_shared->mapped.emplace(rep->id, std::move(local)).first;
+    }
+    appendTransformed(*it->second, xf);
+}
+
+void Builder::appendTransformed(const Mesh& local, const Mat4& xf) {
+    const std::uint32_t base = static_cast<std::uint32_t>(M.positions.size());
+    const std::uint32_t firstTriangle = static_cast<std::uint32_t>(M.triangleCount());
+    // Factor de escala de la matriz (las colocaciones son rigidas, pero un
+    // MAPPED_ITEM puede escalar).
+    const double scale = length(xf.direction(Vec3(1, 0, 0)));
+    for (std::size_t i = 0; i < local.positions.size(); ++i) {
+        M.addVertex(xf.point(local.positions[i]), normalize(xf.direction(local.normals[i])));
+    }
+    for (std::uint32_t index : local.indices) M.indices.push_back(base + index);
+    for (std::size_t i = 0; i + 1 < local.edgeLines.size(); i += 2) {
+        const bool curve = i / 2 < local.edgeCurve.size() && local.edgeCurve[i / 2] != 0;
+        M.addSegment(xf.point(local.edgeLines[i]), xf.point(local.edgeLines[i + 1]), curve);
+    }
+    for (const FaceFeature& f : local.features.faces) {
+        FaceFeature g = f;
+        g.firstTriangle += firstTriangle;
+        g.radius = f.radius * scale;
+        g.axisOrigin = xf.point(f.axisOrigin);
+        g.axisDir = normalize(xf.direction(f.axisDir));
+        M.features.faces.push_back(g);
+    }
+    for (const CircleFeature& c : local.features.circles) {
+        CircleFeature d = c;
+        d.center = xf.point(c.center);
+        d.normal = normalize(xf.direction(c.normal));
+        d.xAxis = normalize(xf.direction(c.xAxis));
+        d.radius = c.radius * scale;
+        M.features.circles.push_back(d);
+    }
+    for (const ContourFeature& c : local.features.contours) {
+        ContourFeature d = c;
+        for (Vec3& q : d.points) q = xf.point(q);
+        d.normal = normalize(xf.direction(c.normal));
+        M.features.contours.push_back(d);
+    }
+    M.faces += local.faces;
+    M.facesFailed += local.facesFailed;
+    M.facesApproximated += local.facesApproximated;
+    M.solids += local.solids;
 }
 
 void Builder::emitRepresentation(const Entity* rep, const Mat4& xf, int depth) {
@@ -494,7 +596,7 @@ void Builder::emitItem(const Entity* item, const Mat4& xf, int depth) {
         if (frameOf((*rm)[0], &origin) && frameOf(p[2], &target)) {
             local = frameToMatrix(target) * inverseRigid(frameToMatrix(origin));
         }
-        emitRepresentation(res((*rm)[1]), xf * local, depth + 1);
+        emitMapped(res((*rm)[1]), xf * local, depth + 1);
         return;
     }
     if (item->is("GEOMETRIC_CURVE_SET") || item->is("GEOMETRIC_SET")) {
@@ -1377,8 +1479,8 @@ bool Builder::sweptCurveOf(const Entity* curve, SweptCurve* out) const {
 std::shared_ptr<const ParamSurface> Builder::paramSurfaceOf(const Entity* surf, int depth) {
     surf = basisSurface(surf);
     if (!surf || depth > 6) return nullptr;
-    const auto hit = m_paramCache.find(surf->id);
-    if (hit != m_paramCache.end()) return hit->second;
+    const auto hit = m_shared->surfaces.find(surf->id);
+    if (hit != m_shared->surfaces.end()) return hit->second;
 
     std::shared_ptr<const ParamSurface> result;
     const std::vector<Value>& p = surf->params();
@@ -1410,7 +1512,7 @@ std::shared_ptr<const ParamSurface> Builder::paramSurfaceOf(const Entity* surf, 
     } else if (surfaceOf(surf, &analytic)) {
         result = makeAnalytic(analytic);
     }
-    m_paramCache.emplace(surf->id, result);
+    m_shared->surfaces.emplace(surf->id, result);
     return result;
 }
 

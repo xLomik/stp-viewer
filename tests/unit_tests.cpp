@@ -733,6 +733,118 @@ TEST(step_creo_style_assembly_places_each_copy_once) {
     CHECK_NEAR(mesh.bounds.size().y, single.bounds.size().y, 1e-6);
 }
 
+// Una pieza colocada dos veces se malla una sola vez y se copia: la copia
+// girada y movida conserva sus circulos y caras para medir.
+TEST(step_repeated_part_copies_keep_features) {
+    std::string text = readText("tests/samples/placa_agujero.stp");
+    const std::string extra =
+        "#9010=PRODUCT('asm','asm','',(#232));\n"
+        "#9011=PRODUCT_DEFINITION_FORMATION_WITH_SPECIFIED_SOURCE('','',#9010,.NOT_KNOWN.);\n"
+        "#9012=PRODUCT_DEFINITION('design','',#9011,#235);\n"
+        "#9013=PRODUCT_DEFINITION_SHAPE('','',#9012);\n"
+        "#9014=SHAPE_REPRESENTATION('',(#9020,#9021,#9022),#224);\n"
+        "#9015=SHAPE_DEFINITION_REPRESENTATION(#9013,#9014);\n"
+        "#9020=AXIS2_PLACEMENT_3D('',#9030,#9031,#9032);\n"
+        "#9021=AXIS2_PLACEMENT_3D('',#9030,#9031,#9032);\n"
+        "#9022=AXIS2_PLACEMENT_3D('',#9033,#9031,#9034);\n"
+        "#9030=CARTESIAN_POINT('',(0.,0.,0.));\n"
+        "#9031=DIRECTION('',(0.,0.,1.));\n"
+        "#9032=DIRECTION('',(1.,0.,0.));\n"
+        "#9033=CARTESIAN_POINT('',(100.,0.,0.));\n"
+        "#9034=DIRECTION('',(0.,1.,0.));\n"
+        "#9040=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#9012,#236,$);\n"
+        "#9041=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','','',#9012,#236,$);\n"
+        "#9044=ITEM_DEFINED_TRANSFORMATION('','',#228,#9021);\n"
+        "#9045=ITEM_DEFINED_TRANSFORMATION('','',#228,#9022);\n"
+        "#9046=(REPRESENTATION_RELATIONSHIP('','',#229,#9014)"
+        "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#9044)SHAPE_REPRESENTATION_RELATIONSHIP());\n"
+        "#9047=(REPRESENTATION_RELATIONSHIP('','',#229,#9014)"
+        "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#9045)SHAPE_REPRESENTATION_RELATIONSHIP());\n";
+    text.insert(text.find("ENDSEC;", text.find("DATA;")), extra);
+
+    stp::Mesh single;
+    CHECK(loadStepText(readText("tests/samples/placa_agujero.stp"), &single));
+    stp::Mesh mesh;
+    CHECK(loadStepText(text, &mesh));
+    CHECK(mesh.solids == 2);
+    CHECK(mesh.triangleCount() == 2 * single.triangleCount());
+    CHECK(mesh.edgeLines.size() == 2 * single.edgeLines.size());
+    CHECK(mesh.features.faces.size() == 2 * single.features.faces.size());
+    CHECK(mesh.features.circles.size() == 2 * single.features.circles.size());
+
+    std::uint32_t next = 0;
+    bool ordered = true;
+    for (const stp::FaceFeature& f : mesh.features.faces) {
+        if (f.firstTriangle != next || f.triangleCount == 0) ordered = false;
+        next = f.firstTriangle + f.triangleCount;
+    }
+    CHECK(ordered);
+    CHECK(next == mesh.triangleCount());
+
+    // La segunda copia: girada 90 grados alrededor de z y movida 100 en x.
+    int matched = 0;
+    for (const stp::CircleFeature& c : single.features.circles) {
+        const stp::Vec3 expected(100.0 - c.center.y, c.center.x, c.center.z);
+        for (const stp::CircleFeature& d : mesh.features.circles) {
+            if (stp::distance(d.center, expected) < 1e-9 && std::fabs(d.radius - c.radius) < 1e-9) {
+                ++matched;
+                break;
+            }
+        }
+    }
+    CHECK(matched == static_cast<int>(single.features.circles.size()));
+    bool movedCylinder = false;
+    for (const stp::FaceFeature& f : mesh.features.faces) {
+        if (f.kind == stp::SurfaceKind::Cylinder && f.axisOrigin.x > 50 && std::fabs(f.radius - 10.0) < 1e-9 &&
+            std::fabs(std::fabs(f.axisDir.z) - 1.0) < 1e-9) {
+            movedCylinder = true;
+        }
+    }
+    CHECK(movedCylinder);
+}
+
+// La misma pieza repetida con MAPPED_ITEM dentro de una representacion.
+TEST(step_mapped_item_copies_keep_features) {
+    std::string text = readText("tests/samples/placa_agujero.stp");
+    const std::string sdr = "#238=SHAPE_DEFINITION_REPRESENTATION(#237,#229);";
+    const std::size_t at = text.find(sdr);
+    CHECK(at != std::string::npos);
+    if (at == std::string::npos) return;
+    text.replace(at, sdr.size(), "#238=SHAPE_DEFINITION_REPRESENTATION(#237,#9100);");
+    const std::string extra =
+        "#9100=SHAPE_REPRESENTATION('',(#9102,#9103),#224);\n"
+        "#9101=REPRESENTATION_MAP(#228,#229);\n"
+        "#9102=MAPPED_ITEM('',#9101,#9021);\n"
+        "#9103=MAPPED_ITEM('',#9101,#9022);\n"
+        "#9021=AXIS2_PLACEMENT_3D('',#9030,#9031,#9032);\n"
+        "#9022=AXIS2_PLACEMENT_3D('',#9033,#9031,#9034);\n"
+        "#9030=CARTESIAN_POINT('',(0.,0.,0.));\n"
+        "#9031=DIRECTION('',(0.,0.,1.));\n"
+        "#9032=DIRECTION('',(1.,0.,0.));\n"
+        "#9033=CARTESIAN_POINT('',(100.,0.,0.));\n"
+        "#9034=DIRECTION('',(0.,1.,0.));\n";
+    text.insert(text.find("ENDSEC;", text.find("DATA;")), extra);
+
+    stp::Mesh single;
+    CHECK(loadStepText(readText("tests/samples/placa_agujero.stp"), &single));
+    stp::Mesh mesh;
+    CHECK(loadStepText(text, &mesh));
+    CHECK(mesh.solids == 2);
+    CHECK(mesh.triangleCount() == 2 * single.triangleCount());
+    CHECK(mesh.features.circles.size() == 2 * single.features.circles.size());
+    int matched = 0;
+    for (const stp::CircleFeature& c : single.features.circles) {
+        const stp::Vec3 expected(100.0 - c.center.y, c.center.x, c.center.z);
+        for (const stp::CircleFeature& d : mesh.features.circles) {
+            if (stp::distance(d.center, expected) < 1e-9) {
+                ++matched;
+                break;
+            }
+        }
+    }
+    CHECK(matched == static_cast<int>(single.features.circles.size()));
+}
+
 // Sin estructura de producto se dibuja toda representacion suelta.
 TEST(step_without_products_draws_loose_representation) {
     std::string text = readText("tests/samples/caja.stp");
