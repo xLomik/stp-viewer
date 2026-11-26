@@ -13,7 +13,7 @@ interactivo** y un visor 3D independiente.
 
 | Formato | Extensiones | Que se ve |
 |---|---|---|
-| STEP | `.stp` `.step` | Solido completo, mallado exacto de plano, cilindro, cono, esfera y toro |
+| STEP | `.stp` `.step` | Solido completo y ensambles (tambien los de Creo); mallado exacto de plano, cilindro, cono, esfera, toro, B-spline/NURBS, revolucion, extrusion y offset |
 | IGES | `.igs` `.iges` | Solidos B-rep y superficies recortadas, con sus aristas |
 | DXF | `.dxf` | Planos 2D completos: lineas, polilineas con arcos, circulos, elipses, splines, bloques, cotas y textos; tambien `3DFACE` y mallas en 3D |
 | Mallas | `.stl` `.obj` `.ply` | Triangulos con sombreado plano y realce de cantos |
@@ -419,3 +419,6 @@ wine dist/previewtest.exe dist/StepShellExt.dll pieza.stp
 ## Licencia
 
 MIT. Ver `LICENSE`.
+
+`src/third_party/earcut.hpp` es earcut.hpp v2.2.4 de Mapbox (licencia ISC, con
+su aviso dentro del archivo): triangula las caras planas con agujeros.
