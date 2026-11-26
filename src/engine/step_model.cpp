@@ -610,18 +610,22 @@ void Builder::detectUnits() {
 }
 
 bool Builder::readBSpline(const Entity* curve, BSpline* out) const {
+    // Entidad simple: B_SPLINE_CURVE_WITH_KNOTS('nombre', grado, puntos, ...,
+    // multiplicidades, nudos, ...). Compleja: cada parte sin el nombre, que va
+    // en REPRESENTATION_ITEM; el grado y los puntos en B_SPLINE_CURVE, los
+    // nudos en B_SPLINE_CURVE_WITH_KNOTS y los pesos en RATIONAL_B_SPLINE_CURVE.
     const std::vector<Value>* base = curve->part("B_SPLINE_CURVE_WITH_KNOTS");
     const std::vector<Value>* common = curve->part("B_SPLINE_CURVE");
     if (!common) common = base;
-    if (!common && !base) {
-        common = curve->part("BEZIER_CURVE");
-        if (!common) common = curve->part("UNIFORM_CURVE");
-        if (!common) common = curve->part("QUASI_UNIFORM_CURVE");
-    }
-    if (!common || common->size() < 3) return false;
+    if (!common) common = curve->part("BEZIER_CURVE");
+    if (!common) common = curve->part("UNIFORM_CURVE");
+    if (!common) common = curve->part("QUASI_UNIFORM_CURVE");
+    if (!common || common->empty()) return false;
+    const std::size_t off = (*common)[0].kind == Value::Kind::String ? 1 : 0;
+    if (common->size() < off + 2) return false;
 
-    out->degree = static_cast<int>(numOf(*common, 1, 1));
-    const Value& cpList = (*common)[2];
+    out->degree = static_cast<int>(numOf(*common, off, 1));
+    const Value& cpList = (*common)[off + 1];
     if (!cpList.isList()) return false;
     for (const Value& v : cpList.items) {
         Vec3 p;
@@ -636,13 +640,16 @@ bool Builder::readBSpline(const Entity* curve, BSpline* out) const {
         if (out->weights.size() != out->cps.size()) out->weights.clear();
     }
 
-    if (base && base->size() >= 9) {
-        const Value& mult = (*base)[6];
-        const Value& knots = (*base)[7];
-        if (mult.isList() && knots.isList() && mult.items.size() == knots.items.size()) {
-            for (std::size_t i = 0; i < knots.items.size(); ++i) {
-                const int count = static_cast<int>(mult.items[i].num);
-                for (int k = 0; k < count; ++k) out->knots.push_back(knots.items[i].num);
+    if (base) {
+        const std::size_t k = base == common ? off + 5 : 0;
+        if (base->size() > k + 1) {
+            const Value& mult = (*base)[k];
+            const Value& knots = (*base)[k + 1];
+            if (mult.isList() && knots.isList() && mult.items.size() == knots.items.size()) {
+                for (std::size_t i = 0; i < knots.items.size(); ++i) {
+                    const int count = static_cast<int>(mult.items[i].num);
+                    for (int c = 0; c < count; ++c) out->knots.push_back(knots.items[i].num);
+                }
             }
         }
     }

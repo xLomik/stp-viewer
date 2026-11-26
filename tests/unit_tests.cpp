@@ -744,6 +744,33 @@ TEST(step_without_products_draws_loose_representation) {
     CHECK(mesh.triangleCount() > 0);
 }
 
+// Curva racional escrita como entidad compleja (asi salen los arcos NURBS):
+// el grado y los nudos estan en partes sin nombre.
+TEST(step_complex_rational_bspline_curve_is_a_true_arc) {
+    const std::string text =
+        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\n"
+        "FILE_NAME('','',(''),(''),'','','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n"
+        "#1=CARTESIAN_POINT('',(10.,0.,0.));\n"
+        "#2=CARTESIAN_POINT('',(10.,10.,0.));\n"
+        "#3=CARTESIAN_POINT('',(0.,10.,0.));\n"
+        "#4=(BOUNDED_CURVE()B_SPLINE_CURVE(2,(#1,#2,#3),.CIRCULAR_ARC.,.F.,.F.)"
+        "B_SPLINE_CURVE_WITH_KNOTS((3,3),(0.,1.),.PIECEWISE_BEZIER_KNOTS.)CURVE()"
+        "GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE((1.,0.707106781186548,1.))"
+        "REPRESENTATION_ITEM(''));\n"
+        "#5=GEOMETRIC_CURVE_SET('',(#4));\n"
+        "#6=GEOMETRICALLY_BOUNDED_WIREFRAME_SHAPE_REPRESENTATION('',(#5),#7);\n"
+        "#7=(GEOMETRIC_REPRESENTATION_CONTEXT(3)REPRESENTATION_CONTEXT('',''));\n"
+        "ENDSEC;\nEND-ISO-10303-21;\n";
+    stp::Mesh mesh;
+    CHECK(loadStepText(text, &mesh));
+    CHECK(mesh.edgeLines.size() >= 8);
+    double worst = 0.0;
+    for (const stp::Vec3& p : mesh.edgeLines) {
+        worst = std::max(worst, std::fabs(stp::length(p) - 10.0));
+    }
+    CHECK_NEAR(worst, 0.0, 1e-6);
+}
+
 TEST(features_step_units_inch) {
     std::string text = readText("tests/samples/caja.stp");
     const std::string mm = "( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) )";
