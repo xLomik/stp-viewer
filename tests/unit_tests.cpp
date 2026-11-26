@@ -18,6 +18,7 @@
 #include "../src/export/pdf_writer.h"
 #include "../src/engine/measure.h"
 #include "../src/engine/nurbs.h"
+#include "../src/engine/surfaces.h"
 #include "../src/formats/formats.h"
 #include "../src/render/renderer.h"
 #include "../src/ui/recent_files.h"
@@ -26,6 +27,8 @@
 #include "../src/ui/view_cube_math.h"
 
 namespace {
+
+constexpr double kPiTest = 3.14159265358979323846;
 
 struct TestCase {
     const char* name;
@@ -769,6 +772,238 @@ TEST(step_complex_rational_bspline_curve_is_a_true_arc) {
         worst = std::max(worst, std::fabs(stp::length(p) - 10.0));
     }
     CHECK_NEAR(worst, 0.0, 1e-6);
+}
+
+// --- superficies libres -------------------------------------------------------
+
+namespace {
+
+// Un STEP minimo con una superficie suelta: el cuerpo define #800 (un
+// SHELL_BASED_SURFACE_MODEL) y aqui se le pone la representacion.
+std::string surfaceDoc(const std::string& body) {
+    return "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\n"
+           "FILE_NAME('','',(''),(''),'','','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n" +
+           body +
+           "#900=(GEOMETRIC_REPRESENTATION_CONTEXT(3)REPRESENTATION_CONTEXT('',''));\n"
+           "#901=MANIFOLD_SURFACE_SHAPE_REPRESENTATION('',(#800),#900);\n"
+           "ENDSEC;\nEND-ISO-10303-21;\n";
+}
+
+double meshArea(const stp::Mesh& mesh) {
+    double area = 0.0;
+    for (std::size_t t = 0; t < mesh.triangleCount(); ++t) {
+        const stp::Vec3& a = mesh.positions[mesh.indices[3 * t]];
+        const stp::Vec3& b = mesh.positions[mesh.indices[3 * t + 1]];
+        const stp::Vec3& c = mesh.positions[mesh.indices[3 * t + 2]];
+        area += 0.5 * stp::length(stp::cross(b - a, c - a));
+    }
+    return area;
+}
+
+bool loadStepStats(const std::string& text, stp::Mesh* mesh, stp::LoadStats* stats) {
+    std::string error;
+    return stp::loadModel(text.data(), text.size(), ".stp", mesh, &error, stats);
+}
+
+}  // namespace
+
+// Un cuarto de cilindro de radio 10 como NURBS racional (entidad compleja):
+// cada vertice de la malla tiene que caer sobre el cilindro, no sobre la
+// cuerda.
+TEST(step_rational_bspline_surface_is_evaluated) {
+    const std::string text = surfaceDoc(
+        "#1=CARTESIAN_POINT('',(10.,0.,0.));\n#2=CARTESIAN_POINT('',(10.,0.,20.));\n"
+        "#3=CARTESIAN_POINT('',(10.,10.,0.));\n#4=CARTESIAN_POINT('',(10.,10.,20.));\n"
+        "#5=CARTESIAN_POINT('',(0.,10.,0.));\n#6=CARTESIAN_POINT('',(0.,10.,20.));\n"
+        "#10=(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,1,((#1,#2),(#3,#4),(#5,#6)),.UNSPECIFIED.,.F.,.F.,.F.)"
+        "B_SPLINE_SURFACE_WITH_KNOTS((3,3),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.)"
+        "GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(((1.,1.),"
+        "(0.707106781186548,0.707106781186548),(1.,1.)))REPRESENTATION_ITEM('')SURFACE());\n"
+        "#20=VERTEX_POINT('',#1);\n#21=VERTEX_POINT('',#5);\n#22=VERTEX_POINT('',#6);\n#23=VERTEX_POINT('',#2);\n"
+        "#31=CARTESIAN_POINT('',(0.,0.,0.));\n#32=DIRECTION('',(0.,0.,1.));\n#33=DIRECTION('',(1.,0.,0.));\n"
+        "#30=AXIS2_PLACEMENT_3D('',#31,#32,#33);\n#34=CIRCLE('',#30,10.);\n"
+        "#37=CARTESIAN_POINT('',(0.,0.,20.));\n#36=AXIS2_PLACEMENT_3D('',#37,#32,#33);\n#35=CIRCLE('',#36,10.);\n"
+        "#40=VECTOR('',#32,1.);\n#41=LINE('',#5,#40);\n#42=LINE('',#1,#40);\n"
+        "#43=EDGE_CURVE('',#20,#21,#34,.T.);\n#44=EDGE_CURVE('',#21,#22,#41,.T.);\n"
+        "#45=EDGE_CURVE('',#23,#22,#35,.T.);\n#46=EDGE_CURVE('',#20,#23,#42,.T.);\n"
+        "#50=ORIENTED_EDGE('',*,*,#43,.T.);\n#51=ORIENTED_EDGE('',*,*,#44,.T.);\n"
+        "#52=ORIENTED_EDGE('',*,*,#45,.F.);\n#53=ORIENTED_EDGE('',*,*,#46,.F.);\n"
+        "#55=EDGE_LOOP('',(#50,#51,#52,#53));\n#56=FACE_OUTER_BOUND('',#55,.T.);\n"
+        "#57=ADVANCED_FACE('',(#56),#10,.T.);\n#58=OPEN_SHELL('',(#57));\n"
+        "#800=SHELL_BASED_SURFACE_MODEL('',(#58));\n");
+    stp::Mesh mesh;
+    stp::LoadStats stats;
+    CHECK(loadStepStats(text, &mesh, &stats));
+    CHECK(stats.facesFailed == 0);
+    CHECK(stats.facesApproximated == 0);
+    CHECK(mesh.triangleCount() > 8);
+    double worst = 0.0, worstNormal = 0.0;
+    for (std::size_t i = 0; i < mesh.positions.size(); ++i) {
+        const stp::Vec3& p = mesh.positions[i];
+        worst = std::max(worst, std::fabs(std::hypot(p.x, p.y) - 10.0));
+        const stp::Vec3 radial = stp::normalize(stp::Vec3(p.x, p.y, 0));
+        worstNormal = std::max(worstNormal, 1.0 - std::fabs(stp::dot(mesh.normals[i], radial)));
+    }
+    CHECK_NEAR(worst, 0.0, 1e-6);
+    CHECK_NEAR(worstNormal, 0.0, 1e-4);
+    // Area de un cuarto de cilindro: (pi/2) * 10 * 20.
+    CHECK_NEAR(meshArea(mesh), kPiTest / 2 * 10 * 20, 0.02 * kPiTest / 2 * 10 * 20);
+}
+
+// Revolucion de una recta que corta el eje (un cono) limitada solo por la
+// circunferencia de la base: la cara llega hasta el vertice.
+TEST(step_revolution_cone_reaches_its_apex) {
+    const std::string text = surfaceDoc(
+        "#1=CARTESIAN_POINT('',(10.,0.,0.));\n#2=DIRECTION('',(-1.,0.,1.));\n#3=VECTOR('',#2,1.);\n"
+        "#4=LINE('',#1,#3);\n#5=CARTESIAN_POINT('',(0.,0.,0.));\n#6=DIRECTION('',(0.,0.,1.));\n"
+        "#7=AXIS1_PLACEMENT('',#5,#6);\n#8=SURFACE_OF_REVOLUTION('',#4,#7);\n"
+        "#9=DIRECTION('',(1.,0.,0.));\n#10=AXIS2_PLACEMENT_3D('',#5,#6,#9);\n#11=CIRCLE('',#10,10.);\n"
+        "#12=VERTEX_POINT('',#1);\n#13=EDGE_CURVE('',#12,#12,#11,.T.);\n"
+        "#14=ORIENTED_EDGE('',*,*,#13,.T.);\n#15=EDGE_LOOP('',(#14));\n"
+        "#16=FACE_OUTER_BOUND('',#15,.T.);\n#17=ADVANCED_FACE('',(#16),#8,.T.);\n"
+        "#18=OPEN_SHELL('',(#17));\n#800=SHELL_BASED_SURFACE_MODEL('',(#18));\n");
+    stp::Mesh mesh;
+    stp::LoadStats stats;
+    CHECK(loadStepStats(text, &mesh, &stats));
+    CHECK(stats.facesFailed == 0);
+    CHECK(stats.facesApproximated == 0);
+    double worst = 0.0, top = -1e9;
+    for (const stp::Vec3& p : mesh.positions) {
+        worst = std::max(worst, std::fabs(std::hypot(p.x, p.y) + p.z - 10.0));
+        top = std::max(top, p.z);
+    }
+    CHECK_NEAR(worst, 0.0, 1e-6);
+    CHECK_NEAR(top, 10.0, 1e-6);
+    // Area lateral del cono: pi * r * generatriz.
+    const double expected = kPiTest * 10.0 * 10.0 * std::sqrt(2.0);
+    CHECK_NEAR(meshArea(mesh), expected, 0.02 * expected);
+}
+
+// Toro huso (r > R): la cara del domo vive en la rama interior, la que pasa por
+// el eje. Antes se invertia siempre con la rama exterior y salia torcida.
+TEST(step_spindle_torus_dome_uses_inner_branch) {
+    const double z = std::sqrt(100.0 - 25.0);  // (rho + R)^2 + z^2 = r^2 con rho = 3
+    char circle[256];
+    std::snprintf(circle, sizeof(circle),
+                  "#20=CARTESIAN_POINT('',(0.,0.,%.15f));\n#21=CARTESIAN_POINT('',(3.,0.,%.15f));\n", z, z);
+    const std::string text = surfaceDoc(
+        "#1=CARTESIAN_POINT('',(0.,0.,0.));\n#2=DIRECTION('',(0.,0.,1.));\n#3=DIRECTION('',(1.,0.,0.));\n"
+        "#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n#5=TOROIDAL_SURFACE('',#4,2.,10.);\n" + std::string(circle) +
+        "#22=AXIS2_PLACEMENT_3D('',#20,#2,#3);\n#23=CIRCLE('',#22,3.);\n#24=VERTEX_POINT('',#21);\n"
+        "#25=EDGE_CURVE('',#24,#24,#23,.T.);\n#26=ORIENTED_EDGE('',*,*,#25,.T.);\n"
+        "#27=EDGE_LOOP('',(#26));\n#28=FACE_OUTER_BOUND('',#27,.T.);\n"
+        "#29=ADVANCED_FACE('',(#28),#5,.F.);\n#30=OPEN_SHELL('',(#29));\n"
+        "#800=SHELL_BASED_SURFACE_MODEL('',(#30));\n");
+    stp::Mesh mesh;
+    stp::LoadStats stats;
+    CHECK(loadStepStats(text, &mesh, &stats));
+    CHECK(stats.facesFailed == 0);
+    double worst = 0.0, top = -1e9, bottom = 1e9;
+    for (const stp::Vec3& p : mesh.positions) {
+        const double rho = std::hypot(p.x, p.y);
+        worst = std::max(worst, std::fabs(std::hypot(rho + 2.0, p.z) - 10.0));
+        top = std::max(top, p.z);
+        bottom = std::min(bottom, p.z);
+    }
+    CHECK_NEAR(worst, 0.0, 1e-6);
+    CHECK_NEAR(top, std::sqrt(96.0), 1e-6);  // el eje: R + r cos v = 0
+    CHECK_NEAR(bottom, z, 1e-6);
+}
+
+TEST(surface_spindle_torus_invert_round_trips) {
+    stp::Surface torus;
+    torus.type = stp::Surface::Type::Torus;
+    torus.radius = 2.0;
+    torus.minorRadius = 10.0;
+    for (double v : {1.9, 2.3, -2.0, 0.4}) {
+        for (double u : {0.3, 2.5, -1.2}) {
+            const stp::Vec3 p = torus.eval(u, v);
+            const stp::Vec2 t = torus.invert(p);
+            CHECK_NEAR(stp::distance(torus.eval(t.x, t.y), p), 0.0, 1e-9);
+        }
+    }
+}
+
+// Banda de cilindro limitada por dos circunferencias, sin arista de costura:
+// los dos contornos dan la vuelta completa y la cara es la franja entre ellos.
+TEST(step_cylinder_band_without_seam_edge) {
+    const std::string text = surfaceDoc(
+        "#1=CARTESIAN_POINT('',(0.,0.,0.));\n#2=DIRECTION('',(0.,0.,1.));\n#3=DIRECTION('',(1.,0.,0.));\n"
+        "#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n#5=CYLINDRICAL_SURFACE('',#4,5.);\n"
+        "#6=CIRCLE('',#4,5.);\n#7=CARTESIAN_POINT('',(0.,0.,10.));\n#8=AXIS2_PLACEMENT_3D('',#7,#2,#3);\n"
+        "#9=CIRCLE('',#8,5.);\n#10=CARTESIAN_POINT('',(5.,0.,0.));\n#11=CARTESIAN_POINT('',(5.,0.,10.));\n"
+        "#12=VERTEX_POINT('',#10);\n#13=VERTEX_POINT('',#11);\n"
+        "#14=EDGE_CURVE('',#12,#12,#6,.T.);\n#15=EDGE_CURVE('',#13,#13,#9,.T.);\n"
+        "#16=ORIENTED_EDGE('',*,*,#14,.T.);\n#17=ORIENTED_EDGE('',*,*,#15,.F.);\n"
+        "#18=EDGE_LOOP('',(#16));\n#19=EDGE_LOOP('',(#17));\n"
+        "#20=FACE_OUTER_BOUND('',#18,.T.);\n#21=FACE_BOUND('',#19,.T.);\n"
+        "#22=ADVANCED_FACE('',(#20,#21),#5,.T.);\n#23=OPEN_SHELL('',(#22));\n"
+        "#800=SHELL_BASED_SURFACE_MODEL('',(#23));\n");
+    stp::Mesh mesh;
+    stp::LoadStats stats;
+    CHECK(loadStepStats(text, &mesh, &stats));
+    CHECK(stats.facesFailed == 0);
+    const double expected = 2 * kPiTest * 5.0 * 10.0;
+    CHECK_NEAR(meshArea(mesh), expected, 0.02 * expected);
+    CHECK_NEAR(mesh.bounds.size().z, 10.0, 1e-9);
+}
+
+// Piezas generadas con OCCT con cada tipo de superficie libre: ninguna cara
+// puede quedar plana a la fuerza ni sin malla.
+TEST(step_freeform_samples_have_no_flattened_faces) {
+    for (const char* name : {"tests/samples/lamina_doblada_nurbs.stp", "tests/samples/revolucion_spline.stp",
+                             "tests/samples/extrusion_spline.stp", "tests/samples/offset_cascara.stp",
+                             "tests/samples/nurbs_redondeos.stp"}) {
+        stp::Mesh mesh;
+        stp::LoadStats stats;
+        CHECK(loadStepStats(readText(name), &mesh, &stats));
+        if (stats.facesFailed != 0 || stats.facesApproximated != 0) {
+            std::printf("    %s: fallidas %d, aproximadas %d\n", name, stats.facesFailed, stats.facesApproximated);
+        }
+        CHECK(stats.facesFailed == 0);
+        CHECK(stats.facesApproximated == 0);
+        CHECK(stats.faces > 0);
+    }
+}
+
+// La lamina doblada: el doblez (radio interior 3, espesor 2) es un cuarto de
+// cilindro, no un chaflan. Sus vertices quedan a radio 3 o 5 del eje del
+// doblez, que pasa por una esquina de la caja de la cara.
+TEST(step_bent_sheet_bend_is_round) {
+    stp::Mesh mesh;
+    CHECK(loadStepText(readText("tests/samples/lamina_doblada_nurbs.stp"), &mesh));
+    int round = 0;
+    for (const stp::FaceFeature& f : mesh.features.faces) {
+        if (f.kind != stp::SurfaceKind::Other) continue;
+        stp::BBox box;
+        for (std::uint32_t t = f.firstTriangle; t < f.firstTriangle + f.triangleCount; ++t) {
+            for (int k = 0; k < 3; ++k) box.add(mesh.positions[mesh.indices[3 * t + k]]);
+        }
+        const double size[3] = {box.size().x, box.size().y, box.size().z};
+        const int longAxis = static_cast<int>(std::max_element(size, size + 3) - size);
+        const int a = (longAxis + 1) % 3, b = (longAxis + 2) % 3;
+        const double r = size[a];
+        if (std::fabs(size[a] - size[b]) > 1e-6 || (std::fabs(r - 3) > 1e-6 && std::fabs(r - 5) > 1e-6)) continue;
+        const double lo[3] = {box.lo.x, box.lo.y, box.lo.z};
+        const double hi[3] = {box.hi.x, box.hi.y, box.hi.z};
+        double best = 1e9;
+        for (int corner = 0; corner < 4; ++corner) {
+            const double ca = corner & 1 ? hi[a] : lo[a];
+            const double cb = corner & 2 ? hi[b] : lo[b];
+            double worst = 0.0;
+            for (std::uint32_t t = f.firstTriangle; t < f.firstTriangle + f.triangleCount; ++t) {
+                for (int k = 0; k < 3; ++k) {
+                    const stp::Vec3& p = mesh.positions[mesh.indices[3 * t + k]];
+                    const double c[3] = {p.x, p.y, p.z};
+                    worst = std::max(worst, std::fabs(std::hypot(c[a] - ca, c[b] - cb) - r));
+                }
+            }
+            best = std::min(best, worst);
+        }
+        CHECK_NEAR(best, 0.0, 1e-5);
+        ++round;
+    }
+    CHECK(round == 2);  // cara interior y exterior del doblez
 }
 
 TEST(features_step_units_inch) {

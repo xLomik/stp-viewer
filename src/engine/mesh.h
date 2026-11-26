@@ -74,6 +74,7 @@ struct Mesh {
 
     int faces = 0;          // faces successfully tessellated
     int facesFailed = 0;    // faces that produced no triangles
+    int facesApproximated = 0;  // superficie no soportada: plano por el contorno
     int solids = 0;
 
     bool empty() const { return indices.empty() && edgeLines.empty() && texts.empty(); }

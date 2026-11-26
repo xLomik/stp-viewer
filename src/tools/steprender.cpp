@@ -116,8 +116,8 @@ int main(int argc, char** argv) {
 
     const stp::Vec3 s = mesh.bounds.size();
     std::printf("esquema : %s\n", stats.schema.c_str());
-    std::printf("solidos : %d  caras: %d (fallidas %d)\n", stats.solids, stats.faces,
-                stats.facesFailed);
+    std::printf("solidos : %d  caras: %d (fallidas %d, aproximadas %d)\n", stats.solids,
+                stats.faces, stats.facesFailed, stats.facesApproximated);
     std::printf("triangulos: %zu  aristas: %zu\n", mesh.triangleCount(), mesh.edgeLines.size() / 2);
     std::printf("tamano  : %.3f x %.3f x %.3f\n", s.x, s.y, s.z);
     const stp::PlanarInfo planar = stp::detectPlanar(mesh);

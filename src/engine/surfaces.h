@@ -1,6 +1,6 @@
 // Analytic surfaces with a (u,v) parameterization, evaluation and inversion.
-// Anything the engine does not model analytically becomes Type::Freeform and is
-// tessellated on a best-fit plane through its boundary.
+// B-spline, swept and offset surfaces live in freeform.h; Type::Freeform only
+// tags the faces meshed from them.
 #pragma once
 
 #include "geom.h"

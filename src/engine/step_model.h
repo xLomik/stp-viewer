@@ -15,6 +15,7 @@ struct LoadStats {
     int solids = 0;
     int faces = 0;
     int facesFailed = 0;
+    int facesApproximated = 0;  // mallas planas de superficies que no se evaluan
     std::size_t triangles = 0;
     double deflection = 0.0;
     bool truncated = false;  // se acabo el tiempo antes de terminar

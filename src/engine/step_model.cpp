@@ -3,10 +3,12 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <memory>
 #include <unordered_map>
 #include <unordered_set>
 
 #include "budget.h"
+#include "freeform.h"
 #include "surfaces.h"
 #include "tessellate.h"
 
@@ -15,6 +17,12 @@ namespace {
 
 constexpr int kMaxInstances = 20000;
 constexpr int kMaxDepth = 32;
+
+// El valor de t + k*period mas cercano a near.
+double nearestPeriod(double t, double near, double period) {
+    if (period <= 0) return t;
+    return t + period * std::round((near - t) / period);
+}
 
 double normalizeAngle(double a) {
     while (a <= -kPi) a += 2 * kPi;
@@ -62,6 +70,16 @@ struct BSpline {
         }
         return std::fabs(w[degree]) > 1e-15 ? d[degree] * (1.0 / w[degree]) : d[degree];
     }
+};
+
+struct BBox2 {
+    Vec2 lo{1e300, 1e300};
+    Vec2 hi{-1e300, -1e300};
+    void add(const Vec2& p) {
+        lo = Vec2(std::min(lo.x, p.x), std::min(lo.y, p.y));
+        hi = Vec2(std::max(hi.x, p.x), std::max(hi.y, p.y));
+    }
+    Vec2 center() const { return Vec2((lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5); }
 };
 
 void appendUnique(std::vector<Vec3>* out, const Vec3& p, double tol) {
@@ -141,6 +159,17 @@ private:
     void addFullSurface(const Surface& surf, const Mat4& xf);
     void addPlanarFallback(const std::vector<std::vector<Vec3>>& loops, const Mat4& xf,
                            bool flipped);
+
+    // Superficies libres (freeform.h).
+    std::unordered_map<int, std::shared_ptr<const ParamSurface>> m_paramCache;
+    const Entity* basisSurface(const Entity* surf) const;
+    bool readBSplineSurface(const Entity* surf, NurbsSurface* out) const;
+    bool sweptCurveOf(const Entity* curve, SweptCurve* out) const;
+    std::shared_ptr<const ParamSurface> paramSurfaceOf(const Entity* surf, int depth = 0);
+    void paramSteps(const ParamSurface& surf, double u0, double u1, double v0, double v1,
+                    double* uStep, double* vStep) const;
+    bool addParametric(const ParamSurface& surf, const std::vector<std::vector<Vec3>>& loops,
+                       const Mat4& xf, bool flipped);
 };
 
 bool Builder::pointOf(const Value& v, Vec3* out) const {
@@ -195,14 +224,26 @@ bool Builder::vertexPoint(const Value& v, Vec3* out) const {
     return pointOf(v, out);
 }
 
+// Tamano del modelo para la tolerancia de mallado. Se mide con los vertices de
+// las aristas: los puntos de control de las B-spline y los origenes de los
+// ejes pueden quedar muy lejos de la pieza (en linkrods.stp la caja de todos
+// los CARTESIAN_POINT es 8 veces la de la pieza) y la malla saldria facetada.
 void Builder::estimateSize() {
     BBox box;
     for (const auto& kv : F.entities()) {
-        const std::vector<Value>* p = kv.second.part("CARTESIAN_POINT");
-        if (!p || p->size() < 2) continue;
-        const Value& c = (*p)[1];
-        if (!c.isList() || c.items.size() < 3) continue;
-        box.add(Vec3(c.items[0].num, c.items[1].num, c.items[2].num));
+        const std::vector<Value>* p = kv.second.part("VERTEX_POINT");
+        Vec3 q;
+        if (p && p->size() > 1 && pointOf((*p)[1], &q)) box.add(q);
+    }
+    if (!box.valid() || box.diagonal() <= 1e-9) {
+        box = BBox();
+        for (const auto& kv : F.entities()) {
+            const std::vector<Value>* p = kv.second.part("CARTESIAN_POINT");
+            if (!p || p->size() < 2) continue;
+            const Value& c = (*p)[1];
+            if (!c.isList() || c.items.size() < 3) continue;
+            box.add(Vec3(c.items[0].num, c.items[1].num, c.items[2].num));
+        }
     }
     m_modelSize = box.valid() ? box.diagonal() : 1.0;
     if (!(m_modelSize > 1e-9)) m_modelSize = 1.0;
@@ -1041,6 +1082,7 @@ void Builder::addPlanarFallback(const std::vector<std::vector<Vec3>>& loops, con
         }
     }
     ++M.faces;
+    ++M.facesApproximated;
 }
 
 // Closed surfaces (a whole sphere or torus) are written with a VERTEX_LOOP:
@@ -1204,6 +1246,501 @@ void Builder::addTessellated(const Surface& surf, const std::vector<std::vector<
     ++M.faces;
 }
 
+// --- superficies libres -------------------------------------------------------
+
+// Una superficie recortada por parametros o por curvas: la cara ya trae su
+// propio contorno, basta la superficie de base.
+const Entity* Builder::basisSurface(const Entity* surf) const {
+    for (int depth = 0; surf && depth < 8; ++depth) {
+        if (!surf->is("RECTANGULAR_TRIMMED_SURFACE") && !surf->is("CURVE_BOUNDED_SURFACE")) break;
+        const std::vector<Value>& p = surf->params();
+        surf = p.size() > 1 ? res(p[1]) : nullptr;
+    }
+    return surf;
+}
+
+bool Builder::readBSplineSurface(const Entity* surf, NurbsSurface* out) const {
+    // Igual que las curvas: en la entidad simple el primer parametro es el
+    // nombre; en la compleja cada parte trae solo lo suyo.
+    const std::vector<Value>* base = surf->part("B_SPLINE_SURFACE_WITH_KNOTS");
+    const std::vector<Value>* common = surf->part("B_SPLINE_SURFACE");
+    if (!common) common = base;
+    if (!common) common = surf->part("BEZIER_SURFACE");
+    if (!common) common = surf->part("UNIFORM_SURFACE");
+    if (!common) common = surf->part("QUASI_UNIFORM_SURFACE");
+    if (!common || common->empty()) return false;
+    const std::size_t off = (*common)[0].kind == Value::Kind::String ? 1 : 0;
+    if (common->size() < off + 3) return false;
+
+    out->degreeU = static_cast<int>(numOf(*common, off, 0));
+    out->degreeV = static_cast<int>(numOf(*common, off + 1, 0));
+    const Value& grid = (*common)[off + 2];
+    if (out->degreeU < 1 || out->degreeV < 1 || !grid.isList() || grid.items.empty()) return false;
+    out->countU = static_cast<int>(grid.items.size());
+    out->countV = grid.items[0].isList() ? static_cast<int>(grid.items[0].items.size()) : 0;
+    if (out->countV < 2) return false;
+    out->controls.reserve(static_cast<std::size_t>(out->countU) * out->countV);
+    for (const Value& row : grid.items) {
+        if (!row.isList() || static_cast<int>(row.items.size()) != out->countV) return false;
+        for (const Value& v : row.items) {
+            Vec3 q;
+            if (!pointOf(v, &q)) return false;
+            out->controls.push_back(q);
+        }
+    }
+
+    const std::vector<Value>* rational = surf->part("RATIONAL_B_SPLINE_SURFACE");
+    if (rational && !rational->empty() && rational->back().isList()) {
+        for (const Value& row : rational->back().items) {
+            if (!row.isList()) break;
+            for (const Value& w : row.items) out->weights.push_back(w.num);
+        }
+        if (out->weights.size() != out->controls.size()) out->weights.clear();
+    }
+
+    auto expand = [](const Value& mult, const Value& knots, std::vector<double>* outKnots) {
+        if (!mult.isList() || !knots.isList() || mult.items.size() != knots.items.size()) return;
+        for (std::size_t i = 0; i < knots.items.size(); ++i) {
+            const int count = static_cast<int>(mult.items[i].num);
+            for (int c = 0; c < count; ++c) outKnots->push_back(knots.items[i].num);
+        }
+    };
+    if (base) {
+        const std::size_t k = base == common ? off + 7 : 0;
+        if (base->size() > k + 3) {
+            expand((*base)[k], (*base)[k + 2], &out->knotsU);
+            expand((*base)[k + 1], (*base)[k + 3], &out->knotsV);
+        }
+    }
+    auto clamped = [](int count, int degree, std::vector<double>* knots) {
+        knots->clear();
+        for (int i = 0; i <= degree; ++i) knots->push_back(0.0);
+        for (int i = 1; i < count - degree; ++i) knots->push_back(static_cast<double>(i) / (count - degree));
+        for (int i = 0; i <= degree; ++i) knots->push_back(1.0);
+    };
+    if (out->knotsU.size() != static_cast<std::size_t>(out->countU + out->degreeU + 1)) {
+        clamped(out->countU, out->degreeU, &out->knotsU);
+    }
+    if (out->knotsV.size() != static_cast<std::size_t>(out->countV + out->degreeV + 1)) {
+        clamped(out->countV, out->degreeV, &out->knotsV);
+    }
+    return out->valid();
+}
+
+bool Builder::sweptCurveOf(const Entity* curve, SweptCurve* out) const {
+    curve = basisCurve(curve);
+    if (!curve) return false;
+    const std::vector<Value>& p = curve->params();
+    if (curve->is("LINE")) {
+        if (p.size() < 3 || !pointOf(p[1], &out->origin)) return false;
+        const Entity* vec = res(p[2]);
+        const std::vector<Value>* vp = vec ? vec->part("VECTOR") : nullptr;
+        Vec3 dir;
+        if (!vp || vp->size() < 3 || !dirOf((*vp)[1], &dir) || length(dir) < 1e-300) return false;
+        out->kind = SweptCurve::Kind::Line;
+        out->direction = normalize(dir) * numOf(*vp, 2, 1.0);
+        return length(out->direction) > 1e-300;
+    }
+    if (curve->is("CIRCLE") || curve->is("ELLIPSE")) {
+        if (p.size() < 3 || !frameOf(p[1], &out->frame)) return false;
+        out->kind = SweptCurve::Kind::Conic;
+        out->r1 = numOf(p, 2, 0.0);
+        out->r2 = curve->is("ELLIPSE") ? numOf(p, 3, out->r1) : out->r1;
+        return out->r1 > 0 && out->r2 > 0;
+    }
+    if (curve->is("POLYLINE")) {
+        if (p.size() < 2 || !p[1].isList()) return false;
+        NurbsCurve& s = out->spline;
+        for (const Value& v : p[1].items) {
+            Vec3 q;
+            if (pointOf(v, &q)) s.controls.push_back(q);
+        }
+        const int n = static_cast<int>(s.controls.size());
+        if (n < 2) return false;
+        s.degree = 1;
+        s.knots.push_back(0.0);
+        for (int i = 0; i < n; ++i) s.knots.push_back(static_cast<double>(i));
+        s.knots.push_back(static_cast<double>(n - 1));
+        out->kind = SweptCurve::Kind::Spline;
+        return s.valid();
+    }
+    BSpline sp;
+    if (!readBSpline(curve, &sp)) return false;
+    out->kind = SweptCurve::Kind::Spline;
+    out->spline.degree = sp.degree;
+    out->spline.knots = sp.knots;
+    out->spline.weights = sp.weights;
+    out->spline.controls = sp.cps;
+    return out->spline.valid();
+}
+
+std::shared_ptr<const ParamSurface> Builder::paramSurfaceOf(const Entity* surf, int depth) {
+    surf = basisSurface(surf);
+    if (!surf || depth > 6) return nullptr;
+    const auto hit = m_paramCache.find(surf->id);
+    if (hit != m_paramCache.end()) return hit->second;
+
+    std::shared_ptr<const ParamSurface> result;
+    const std::vector<Value>& p = surf->params();
+    NurbsSurface nurbs;
+    SweptCurve curve;
+    Surface analytic;
+    if (readBSplineSurface(surf, &nurbs)) {
+        result = makeNurbsSurface(nurbs);
+    } else if (surf->is("SURFACE_OF_REVOLUTION")) {
+        const Entity* axis = p.size() > 2 ? res(p[2]) : nullptr;
+        const std::vector<Value>* ap = axis ? axis->part("AXIS1_PLACEMENT") : nullptr;
+        Vec3 origin, dir(0, 0, 1);
+        if (ap && ap->size() > 1 && pointOf((*ap)[1], &origin) && sweptCurveOf(res(p[1]), &curve)) {
+            if (ap->size() > 2) dirOf((*ap)[2], &dir);
+            result = makeRevolution(curve, origin, dir);
+        }
+    } else if (surf->is("SURFACE_OF_LINEAR_EXTRUSION")) {
+        const Entity* vec = p.size() > 2 ? res(p[2]) : nullptr;
+        const std::vector<Value>* vp = vec ? vec->part("VECTOR") : nullptr;
+        Vec3 dir;
+        if (vp && vp->size() > 2 && dirOf((*vp)[1], &dir) && length(dir) > 1e-300 &&
+            sweptCurveOf(res(p[1]), &curve)) {
+            result = makeExtrusion(curve, normalize(dir) * numOf(*vp, 2, 1.0));
+        }
+    } else if (surf->is("OFFSET_SURFACE")) {
+        const Entity* basis = p.size() > 1 ? res(p[1]) : nullptr;
+        std::shared_ptr<const ParamSurface> base = paramSurfaceOf(basis, depth + 1);
+        if (base) result = makeOffset(base, numOf(p, 2, 0.0));
+    } else if (surfaceOf(surf, &analytic)) {
+        result = makeAnalytic(analytic);
+    }
+    m_paramCache.emplace(surf->id, result);
+    return result;
+}
+
+// Paso de la rejilla en (u,v): flecha de cuerda por debajo de la tolerancia y
+// a lo sumo ~23 grados de giro de la normal por celda, para que las piezas
+// chicas de un ensamble grande no salgan facetadas.
+void Builder::paramSteps(const ParamSurface& S, double u0, double u1, double v0, double v1,
+                         double* uStep, double* vStep) const {
+    const double spanU = std::max(u1 - u0, 0.0), spanV = std::max(v1 - v0, 0.0);
+    double Lu = std::max(spanU, 1e-300), Lv = std::max(spanV, 1e-300);
+    const int N = 7;
+    const double maxAngle = 0.4;
+    const double hu = spanU / (2.0 * N), hv = spanV / (2.0 * N);
+    auto limit = [&](const Vec3& a, const Vec3& s0, const Vec3& b, double h, double* L) {
+        const Vec3 d1 = (b - a) * (0.5 / h);
+        const Vec3 d2 = (a - s0 * 2.0 + b) * (1.0 / (h * h));
+        const double sp2 = dot(d1, d1);
+        if (sp2 <= 1e-300) return;
+        // Solo la parte de S'' normal a la curva aleja la cuerda.
+        const Vec3 bend = d2 - d1 * (dot(d1, d2) / sp2);
+        const double b2 = length(bend);
+        if (b2 <= 1e-300) return;
+        *L = std::min(*L, std::sqrt(8.0 * m_tol / b2));
+        const double sp = std::sqrt(sp2);
+        *L = std::min(*L, maxAngle * sp / b2);  // curvatura = |bend| / |S'|^2
+    };
+    for (int i = 0; i < N; ++i) {
+        for (int j = 0; j < N; ++j) {
+            const double u = u0 + (2 * i + 1) * hu;
+            const double v = v0 + (2 * j + 1) * hv;
+            const Vec3 s0 = S.point(u, v);
+            if (hu > 0) limit(S.point(u - hu, v), s0, S.point(u + hu, v), hu, &Lu);
+            if (hv > 0) limit(S.point(u, v - hv), s0, S.point(u, v + hv), hv, &Lv);
+        }
+    }
+    *uStep = std::max(Lu, spanU / 400.0);
+    *vStep = std::max(Lv, spanV / 400.0);
+}
+
+// Cara sobre una superficie libre: el contorno se lleva a (u,v) invirtiendo
+// cada punto, se arreglan los polos y las caras cerradas sin costura, y se
+// malla con la misma rejilla recortada que las analiticas.
+bool Builder::addParametric(const ParamSurface& S, const std::vector<std::vector<Vec3>>& loops,
+                            const Mat4& xf, bool flipped) {
+    BBox box;
+    for (const auto& loop : loops) {
+        for (const Vec3& q : loop) box.add(q);
+    }
+    const double faceSize = box.valid() ? std::max(box.diagonal(), m_weldTol) : m_modelSize;
+    const double accept = std::max(m_tol * 0.25, m_weldTol);
+    const double poleTol = std::max(faceSize * 1e-5, accept);
+
+    // En un polo la superficie no se mueve al cambiar u (o v): ese parametro
+    // queda indefinido y el punto se reemplaza por el tramo del polo.
+    // Se recorre todo el dominio (no t.x + algo: en un borde acotado eso se
+    // recortaria al mismo punto y cualquier borde pareceria un polo).
+    auto collapsedU = [&](const Vec2& t, const Vec3& q) {
+        if (!S.finiteU()) return false;
+        for (int k = 0; k < 4; ++k) {
+            if (distance(S.point(S.uLo + S.spanU() * (k + 0.5) / 4.0, t.y), q) > poleTol) return false;
+        }
+        return true;
+    };
+    auto collapsedV = [&](const Vec2& t, const Vec3& q) {
+        if (!S.finiteV()) return false;
+        for (int k = 0; k < 4; ++k) {
+            if (distance(S.point(t.x, S.vLo + S.spanV() * (k + 0.5) / 4.0), q) > poleTol) return false;
+        }
+        return true;
+    };
+
+    struct UvLoop {
+        std::vector<Vec2> pts;
+        int wrapU = 0;  // +1/-1: da una vuelta completa en u, en ese sentido
+        int wrapV = 0;
+    };
+    std::vector<UvLoop> uvLoops;
+    for (const auto& loop : loops) {
+        const std::size_t n = loop.size();
+        std::vector<Vec2> uv(n);
+        std::vector<char> poleU(n, 0), poleV(n, 0);
+        Vec2 hint;
+        bool haveHint = false;
+        for (std::size_t i = 0; i < n; ++i) {
+            uv[i] = S.invert(loop[i], haveHint ? &hint : nullptr, accept);
+            poleU[i] = collapsedU(uv[i], loop[i]) ? 1 : 0;
+            poleV[i] = !poleU[i] && collapsedV(uv[i], loop[i]) ? 1 : 0;
+            if (!poleU[i] && !poleV[i]) {
+                hint = uv[i];
+                haveHint = true;
+            }
+        }
+        // Continuidad a traves de la costura de las direcciones periodicas.
+        auto unwrap = [&](bool alongU) {
+            const double period = alongU ? S.uPeriod : S.vPeriod;
+            if (period <= 0) return;
+            const std::vector<char>& skip = alongU ? poleU : poleV;
+            bool have = false;
+            double prev = 0.0;
+            for (std::size_t i = 0; i < n; ++i) {
+                if (skip[i]) continue;
+                double& c = alongU ? uv[i].x : uv[i].y;
+                if (have) c = nearestPeriod(c, prev, period);
+                prev = c;
+                have = true;
+            }
+        };
+        unwrap(true);
+        unwrap(false);
+
+        UvLoop L;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (!poleU[i] && !poleV[i]) {
+                L.pts.push_back(uv[i]);
+                continue;
+            }
+            std::size_t j = i, k = i;
+            bool foundPrev = false, foundNext = false;
+            for (std::size_t s = 1; s < n && !foundPrev; ++s) {
+                j = (i + n - s) % n;
+                foundPrev = !poleU[j] && !poleV[j];
+            }
+            for (std::size_t s = 1; s < n && !foundNext; ++s) {
+                k = (i + s) % n;
+                foundNext = !poleU[k] && !poleV[k];
+            }
+            if (!foundPrev || !foundNext) {
+                L.pts.push_back(uv[i]);
+                continue;
+            }
+            Vec2 a = uv[i], b = uv[i];
+            if (poleU[i]) {
+                a.x = uv[j].x;
+                b.x = k > i ? uv[k].x : nearestPeriod(uv[k].x, uv[j].x, S.uPeriod);
+            } else {
+                a.y = uv[j].y;
+                b.y = k > i ? uv[k].y : nearestPeriod(uv[k].y, uv[j].y, S.vPeriod);
+            }
+            L.pts.push_back(a);
+            if (length(b - a) > 1e-12) L.pts.push_back(b);
+        }
+        if (L.pts.size() < 2) continue;
+        if (S.uPeriod > 0) {
+            const double m = std::round((L.pts.front().x - L.pts.back().x) / S.uPeriod);
+            L.wrapU = m == 0 ? 0 : (m < 0 ? 1 : -1);
+        }
+        if (S.vPeriod > 0) {
+            const double m = std::round((L.pts.front().y - L.pts.back().y) / S.vPeriod);
+            L.wrapV = m == 0 ? 0 : (m < 0 ? 1 : -1);
+        }
+        uvLoops.push_back(std::move(L));
+    }
+
+    std::vector<std::vector<Vec2>> polys;
+    if (loops.empty()) {
+        // Cara sin contorno: todo el dominio (esfera o toro completos).
+        if (!S.finiteU() || !S.finiteV()) return false;
+        polys.push_back({Vec2(S.uLo, S.vLo), Vec2(S.uLo + S.spanU(), S.vLo),
+                         Vec2(S.uLo + S.spanU(), S.vLo + S.spanV()), Vec2(S.uLo, S.vLo + S.spanV())});
+    } else if (uvLoops.empty()) {
+        return false;
+    } else {
+        // Contornos que dan la vuelta completa (cara cerrada sin arista de
+        // costura): se trabaja en coordenadas (a,b), con a la direccion en la
+        // que dan la vuelta.
+        bool alongU = true;
+        std::vector<std::size_t> wrapping;
+        for (std::size_t i = 0; i < uvLoops.size(); ++i) {
+            if (uvLoops[i].wrapU) wrapping.push_back(i);
+        }
+        if (wrapping.empty()) {
+            alongU = false;
+            for (std::size_t i = 0; i < uvLoops.size(); ++i) {
+                if (uvLoops[i].wrapV) wrapping.push_back(i);
+            }
+        }
+        auto swapped = [&](Vec2 q) { return alongU ? q : Vec2(q.y, q.x); };
+        const double P = alongU ? S.uPeriod : S.vPeriod;
+
+        std::vector<char> used(uvLoops.size(), 0);
+        if (wrapping.empty()) {
+            polys.push_back(uvLoops[0].pts);
+            used[0] = 1;
+        } else {
+            used[wrapping[0]] = 1;
+            if (wrapping.size() >= 2) used[wrapping[1]] = 1;
+            auto toPath = [&](const UvLoop& L) {
+                // Polilinea abierta en (a,b) que avanza un periodo en +a desde
+                // su primer punto.
+                std::vector<Vec2> path;
+                for (const Vec2& q : L.pts) path.push_back(swapped(q));
+                const int dir = alongU ? L.wrapU : L.wrapV;
+                path.push_back(Vec2(path[0].x + dir * P, path[0].y));
+                if (dir < 0) {
+                    std::reverse(path.begin(), path.end());
+                    for (Vec2& q : path) q.x += P;
+                }
+                return path;
+            };
+            std::vector<Vec2> A = toPath(uvLoops[wrapping[0]]);
+            const double U = A.front().x;
+            std::vector<Vec2> outer = A;
+            if (wrapping.size() >= 2) {
+                // Franja entre dos contornos: el segundo se corta en [U, U+P].
+                std::vector<Vec2> B = toPath(uvLoops[wrapping[1]]);
+                const double shift = std::floor((U - B.front().x) / P) * P;
+                std::vector<Vec2> two;
+                for (const Vec2& q : B) two.push_back(Vec2(q.x + shift, q.y));
+                for (std::size_t i = 1; i < B.size(); ++i) two.push_back(Vec2(B[i].x + shift + P, B[i].y));
+                std::vector<Vec2> cut;
+                bool started = false;
+                for (std::size_t i = 0; i + 1 < two.size(); ++i) {
+                    const Vec2 a = two[i], b = two[i + 1];
+                    if (!started) {
+                        if (a.x <= U && b.x > U) {
+                            const double f = (U - a.x) / (b.x - a.x);
+                            cut.push_back(Vec2(U, a.y + (b.y - a.y) * f));
+                            started = true;
+                        } else {
+                            continue;
+                        }
+                    }
+                    if (b.x < U + P) {
+                        cut.push_back(b);
+                    } else {
+                        const double f = (U + P - a.x) / (b.x - a.x);
+                        cut.push_back(Vec2(U + P, a.y + (b.y - a.y) * f));
+                        break;
+                    }
+                }
+                if (cut.size() < 2) return false;
+                for (auto it = cut.rbegin(); it != cut.rend(); ++it) outer.push_back(*it);
+            } else {
+                // Un solo contorno: el otro borde de la cara es un polo (o el
+                // borde del dominio) del lado donde queda la cara. El material
+                // queda a la izquierda del contorno visto desde la normal de la
+                // cara; en (u,v), a la izquierda si la cara no esta invertida.
+                // Cambiar u por v refleja el plano.
+                const int dir = alongU ? uvLoops[wrapping[0]].wrapU : uvLoops[wrapping[0]].wrapV;
+                const bool high = ((dir > 0) != flipped) != !alongU;
+                std::vector<double> sides = alongU ? S.uCollapseAt() : S.vCollapseAt();
+                const bool bBounded = alongU ? (S.vBounded && S.vPeriod <= 0) : (S.uBounded && S.uPeriod <= 0);
+                if (bBounded) {
+                    sides.push_back(alongU ? S.vLo : S.uLo);
+                    sides.push_back(alongU ? S.vHi : S.uHi);
+                }
+                const double bPeriod = alongU ? S.vPeriod : S.uPeriod;
+                double bMin = 1e300, bMax = -1e300;
+                for (const Vec2& q : A) {
+                    bMin = std::min(bMin, q.y);
+                    bMax = std::max(bMax, q.y);
+                }
+                const double eps = std::max(bMax - bMin, 1e-9) * 1e-6;
+                bool found = false;
+                double side = 0.0;
+                for (double c : sides) {
+                    // En una direccion periodica, la copia del polo mas cercana
+                    // del lado que toca.
+                    if (bPeriod > 0) {
+                        c = nearestPeriod(c, high ? bMax : bMin, bPeriod);
+                        if (high && c < bMax - eps) c += bPeriod;
+                        if (!high && c > bMin + eps) c -= bPeriod;
+                    }
+                    if (high ? c < bMax - eps : c > bMin + eps) continue;
+                    if (!found || (high ? c < side : c > side)) {
+                        side = c;
+                        found = true;
+                    }
+                }
+                if (!found) return false;
+                outer.push_back(Vec2(U + P, side));
+                outer.push_back(Vec2(U, side));
+            }
+            std::vector<Vec2> back;
+            for (const Vec2& q : outer) back.push_back(swapped(q));
+            polys.push_back(std::move(back));
+        }
+
+        // Agujeros en el mismo periodo que el contorno exterior.
+        BBox2 outerBox;
+        for (const Vec2& q : polys[0]) outerBox.add(q);
+        for (std::size_t i = 0; i < uvLoops.size(); ++i) {
+            if (used[i]) continue;
+            std::vector<Vec2> hole = uvLoops[i].pts;
+            BBox2 hb;
+            for (const Vec2& q : hole) hb.add(q);
+            const Vec2 target = outerBox.center(), center = hb.center();
+            const double su = S.uPeriod > 0 ? nearestPeriod(center.x, target.x, S.uPeriod) - center.x : 0.0;
+            const double sv = S.vPeriod > 0 ? nearestPeriod(center.y, target.y, S.vPeriod) - center.y : 0.0;
+            for (Vec2& q : hole) q = Vec2(q.x + su, q.y + sv);
+            polys.push_back(std::move(hole));
+        }
+    }
+
+    std::vector<Vec2> merged;
+    if (!mergeLoops(polys, &merged, nullptr)) return false;
+    BBox2 mb;
+    for (const Vec2& q : merged) mb.add(q);
+    double uStep = 0.0, vStep = 0.0;
+    paramSteps(S, mb.lo.x, mb.hi.x, mb.lo.y, mb.hi.y, &uStep, &vStep);
+
+    std::vector<Vec2> verts;
+    std::vector<std::array<int, 3>> tris;
+    if (!triangulateGrid(merged, uStep, vStep, &verts, &tris) &&
+        !triangulatePolygon(polys, &verts, &tris, nullptr)) {
+        return false;
+    }
+
+    std::vector<std::uint32_t> ids(verts.size());
+    for (std::size_t i = 0; i < verts.size(); ++i) {
+        const Vec3 p = S.point(verts[i].x, verts[i].y);
+        Vec3 n = S.normal(verts[i].x, verts[i].y);
+        if (flipped) n = -n;
+        ids[i] = M.addVertex(xf.point(p), normalize(xf.direction(n)));
+    }
+    for (const auto& t : tris) {
+        const Vec3 a = M.positions[ids[t[0]]];
+        const Vec3 b = M.positions[ids[t[1]]];
+        const Vec3 c = M.positions[ids[t[2]]];
+        const Vec3 shade = M.normals[ids[t[0]]] + M.normals[ids[t[1]]] + M.normals[ids[t[2]]];
+        if (dot(cross(b - a, c - a), shade) >= 0) {
+            M.addTriangle(ids[t[0]], ids[t[1]], ids[t[2]]);
+        } else {
+            M.addTriangle(ids[t[0]], ids[t[2]], ids[t[1]]);
+        }
+    }
+    ++M.faces;
+    return true;
+}
+
 void Builder::buildFace(const Entity* face, const Mat4& xf) {
     const std::size_t first = M.triangleCount();
     Surface surface;
@@ -1251,13 +1788,22 @@ void Builder::buildFaceTriangles(const Entity* face, const Mat4& xf, Surface* su
         loops.push_back(std::move(pts));
         isOuter.push_back(bound->is("FACE_OUTER_BOUND") ? 1 : 0);
     }
+    const Entity* surfEntity = basisSurface(res(p[2]));
+    const bool sameSense = p.size() > 3 ? p[3].boolValue() : true;
+    auto markFreeform = [&]() {
+        surface->type = Surface::Type::Freeform;
+        *known = true;
+    };
     if (loops.empty()) {
         Surface full;
-        if (surfaceOf(res(p[2]), &full)) {
-            full.flipped = p.size() > 3 ? !p[3].boolValue() : false;
+        if (surfaceOf(surfEntity, &full)) {
+            full.flipped = !sameSense;
             *surface = full;
             *known = true;
             addFullSurface(full, xf);
+        } else if (std::shared_ptr<const ParamSurface> param = paramSurfaceOf(surfEntity)) {
+            if (addParametric(*param, loops, xf, !sameSense)) markFreeform();
+            else ++M.facesFailed;
         } else {
             ++M.facesFailed;
         }
@@ -1280,13 +1826,24 @@ void Builder::buildFaceTriangles(const Entity* face, const Mat4& xf, Surface* su
     }
     if (outerIdx != 0) std::swap(loops[0], loops[outerIdx]);
 
-    const bool sameSense = p.size() > 3 ? p[3].boolValue() : true;
     Surface surf;
-    if (surfaceOf(res(p[2]), &surf)) {
+    if (surfaceOf(surfEntity, &surf)) {
         surf.flipped = !sameSense;
         *surface = surf;
         *known = true;
-        addTessellated(surf, loops, xf);
+        // Las curvas van por el mismo camino que las superficies libres: asi
+        // tambien resuelven polos (vertice del cono, eje de un toro huso) y
+        // caras cerradas sin arista de costura. El plano usa los puntos
+        // exactos del contorno.
+        bool done = false;
+        if (surf.type != Surface::Type::Plane) {
+            std::shared_ptr<const ParamSurface> param = paramSurfaceOf(surfEntity);
+            done = param && addParametric(*param, loops, xf, !sameSense);
+        }
+        if (!done) addTessellated(surf, loops, xf);
+    } else if (std::shared_ptr<const ParamSurface> param = paramSurfaceOf(surfEntity)) {
+        if (addParametric(*param, loops, xf, !sameSense)) markFreeform();
+        else ++M.facesFailed;
     } else {
         addPlanarFallback(loops, xf, !sameSense);
     }
@@ -1307,6 +1864,7 @@ bool Builder::run(std::string* error, LoadStats* stats) {
         stats->solids = M.solids;
         stats->faces = M.faces;
         stats->facesFailed = M.facesFailed;
+        stats->facesApproximated = M.facesApproximated;
         stats->triangles = M.triangleCount();
         stats->deflection = m_tol;
         stats->truncated = m_truncated;

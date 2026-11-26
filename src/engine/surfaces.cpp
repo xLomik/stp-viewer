@@ -75,8 +75,15 @@ Vec2 Surface::invert(const Vec3& p) const {
             return Vec2(std::atan2(ly, lx), std::asin(s));
         }
         case Type::Torus: {
-            const double rho = std::sqrt(lx * lx + ly * ly) - radius;
-            return Vec2(std::atan2(ly, lx), std::atan2(lz, rho));
+            const double rho = std::sqrt(lx * lx + ly * ly);
+            const Vec2 outer(std::atan2(ly, lx), std::atan2(lz, rho - radius));
+            if (minorRadius <= radius) return outer;
+            // Toro huso (r > R): el tubo cruza el eje y un punto puede estar en
+            // la rama del otro lado (R + r cos v < 0, la "lima" interior): se
+            // toma la rama cuyo punto coincide.
+            const Vec2 inner(outer.x + kPi, std::atan2(lz, -rho - radius));
+            return distance(eval(inner.x, inner.y), p) < distance(eval(outer.x, outer.y), p) ? inner
+                                                                                               : outer;
         }
     }
     return Vec2(lx, ly);
