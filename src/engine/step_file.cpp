@@ -377,9 +377,14 @@ bool StepFile::parse(const char* data, std::size_t len, std::string* error) {
     const std::size_t blocks = cuts.size() - 1;
     std::vector<std::vector<Entity>> parsed(blocks);
     std::vector<std::string> schemas(blocks), names(blocks);
+    // Leer es cerca de un tercio de la carga: va de 0 a 300 milesimas.
+    LoadProgress* progress = currentLoadProgress();
+    std::atomic<std::size_t> bytesDone(0);
     parallelQueue(blocks, threads, [&](std::size_t b, int) {
         parsed[b].reserve((cuts[b + 1] - cuts[b]) / 64);
         parseRange(data + cuts[b], cuts[b + 1] - cuts[b], &parsed[b], &schemas[b], &names[b]);
+        const std::size_t done = bytesDone.fetch_add(cuts[b + 1] - cuts[b]) + (cuts[b + 1] - cuts[b]);
+        if (progress) progress->report(static_cast<int>(250.0 * done / len));
     });
 
     std::size_t total = 0;
@@ -395,6 +400,7 @@ bool StepFile::parse(const char* data, std::size_t len, std::string* error) {
         std::vector<Entity>().swap(parsed[b]);
     }
 
+    if (progress) progress->report(300);
     if (m_entities.empty()) {
         if (error) *error = "no se encontraron entidades en la seccion DATA";
         return false;

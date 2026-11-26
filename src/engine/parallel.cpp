@@ -3,7 +3,16 @@
 namespace stp {
 namespace {
 std::atomic<int> g_loadThreads(0);
+thread_local LoadProgress* t_progress = nullptr;
 }  // namespace
+
+LoadProgressScope::LoadProgressScope(LoadProgress* progress) : m_previous(t_progress) {
+    t_progress = progress;
+}
+
+LoadProgressScope::~LoadProgressScope() { t_progress = m_previous; }
+
+LoadProgress* currentLoadProgress() { return t_progress; }
 
 void setLoadThreads(int threads) { g_loadThreads.store(std::max(0, threads)); }
 

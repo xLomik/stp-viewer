@@ -70,7 +70,9 @@ class StepWriter:
         return self.add("CYLINDRICAL_SURFACE('',%s,%.9f)" % (self.axis(origin, z, x), radius))
 
     # --- envoltura del archivo ---------------------------------------------
-    def finish(self, faces, path):
+    def finish(self, faces, path, write=True):
+        """Cierra un solido con su producto. Con write=False solo agrega las
+        entidades: varias piezas en un mismo archivo."""
         shell = self.add("CLOSED_SHELL('',(%s))" % ",".join(faces))
         brep = self.add("MANIFOLD_SOLID_BREP('',%s)" % shell)
 
@@ -115,6 +117,8 @@ class StepWriter:
             "DATA;",
         ]
         footer = ["ENDSEC;", "END-ISO-10303-21;"]
+        if not write:
+            return path
         with open(path, "w") as fh:
             fh.write("\n".join(header + self.lines + footer) + "\n")
         return path
@@ -231,12 +235,66 @@ def make_shaft(path):
     return w.finish(faces, path)
 
 
+def make_perforated(path, nx=6, ny=6):
+    """Placa con nx*ny agujeros: un solo cascaron con muchas caras, para la
+    carga en paralelo por caras."""
+    w = StepWriter("placa_perforada")
+    pitch, r, sz = 10.0, 3.0, 3.0
+    sx, sy = nx * pitch, ny * pitch
+    corners, verts, bottom, top, side = box_faces(w, sx, sy, sz)
+    holes = []
+    for i in range(nx):
+        for j in range(ny):
+            c = (pitch * (i + 0.5), pitch * (j + 0.5))
+            holes.append(hole_edges(w, c[0], c[1], 0.0, sz, r) + (c,))
+    faces = [
+        w.face(w.plane((0, 0, 0), (0, 0, -1), (1, 0, 0)),
+               [(w.loop([(bottom[0], True), (bottom[1], True), (bottom[2], True), (bottom[3], True)]), True)] +
+               [(w.loop([(h[0], True), (h[1], True)]), False) for h in holes]),
+        w.face(w.plane((0, 0, sz), (0, 0, 1), (1, 0, 0)),
+               [(w.loop([(top[0], True), (top[1], True), (top[2], True), (top[3], True)]), True)] +
+               [(w.loop([(h[2], True), (h[3], True)]), False) for h in holes]),
+    ]
+    wall = [(bottom[0], side[1], top[0], side[0], (0, -1, 0), (0, 0, 0)),
+            (bottom[1], side[2], top[1], side[1], (1, 0, 0), (sx, 0, 0)),
+            (bottom[2], side[3], top[2], side[2], (0, 1, 0), (sx, sy, 0)),
+            (bottom[3], side[0], top[3], side[3], (-1, 0, 0), (0, sy, 0))]
+    for b, up, t, down, normal, origin in wall:
+        loop = w.loop([(b, True), (up, True), (t, False), (down, False)])
+        faces.append(w.face(w.plane(origin, normal, (0, 0, 1)), [(loop, True)]))
+    for ba1, ba2, ta1, ta2, seam0, seam1, c in holes:
+        surf = w.cylinder((c[0], c[1], 0), r)
+        faces.append(w.face(surf, [(w.loop([(ba1, True), (seam1, True), (ta1, False), (seam0, False)]), True)], False))
+        faces.append(w.face(surf, [(w.loop([(ba2, True), (seam0, True), (ta2, False), (seam1, False)]), True)], False))
+    return w.finish(faces, path)
+
+
+def make_many_parts(path, count=12):
+    """count piezas distintas (ejes de distinto radio y alto), cada una con su
+    propio producto: para la carga en paralelo por piezas."""
+    w = StepWriter("varias_piezas")
+    for k in range(count):
+        r, h = 4.0 + k, 10.0 + 3 * k
+        ox = 30.0 * k
+        ba1, ba2, ta1, ta2, seam0, seam1 = hole_edges(w, ox, 0.0, 0.0, h, r)
+        surf = w.cylinder((ox, 0, 0), r)
+        faces = [w.face(surf, [(w.loop([(ba1, True), (seam1, True), (ta1, False), (seam0, False)]), True)]),
+                 w.face(surf, [(w.loop([(ba2, True), (seam0, True), (ta2, False), (seam1, False)]), True)]),
+                 w.face(w.plane((ox, 0, 0), (0, 0, -1), (1, 0, 0)), [(w.loop([(ba1, True), (ba2, True)]), True)]),
+                 w.face(w.plane((ox, 0, h), (0, 0, 1), (1, 0, 0)), [(w.loop([(ta1, True), (ta2, True)]), True)])]
+        w.name = "pieza_%d" % (k + 1)
+        w.finish(faces, path, write=(k == count - 1))
+    return path
+
+
 def main():
     out = sys.argv[1] if len(sys.argv) > 1 else "tests/samples"
     os.makedirs(out, exist_ok=True)
     for name, fn in (("caja.stp", make_box),
                      ("placa_agujero.stp", make_plate_with_hole),
-                     ("eje.stp", make_shaft)):
+                     ("eje.stp", make_shaft),
+                     ("placa_perforada.stp", make_perforated),
+                     ("varias_piezas.stp", make_many_parts)):
         print("generado:", fn(os.path.join(out, name)))
 
 

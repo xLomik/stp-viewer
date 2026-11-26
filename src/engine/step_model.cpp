@@ -9,6 +9,7 @@
 
 #include "budget.h"
 #include "freeform.h"
+#include "parallel.h"
 #include "surfaces.h"
 #include "tessellate.h"
 
@@ -103,14 +104,20 @@ class Builder {
 public:
     Builder(const StepFile& file, Mesh* mesh, double quality, int budgetMs)
         : F(file), M(*mesh), m_quality(quality > 0 ? quality : 0.0015), m_budget(budgetMs),
-          m_shared(std::make_shared<SharedCaches>()) {}
+          m_shared(std::make_shared<SharedCaches>()), m_threads(loadThreads()),
+          m_parallelFaces(m_threads > 1), m_progress(currentLoadProgress()),
+          m_facesDone(&m_facesDoneStorage) {}
 
     // Constructor para mallar una pieza en sus coordenadas locales con la
-    // misma tolerancia y el mismo plazo que el principal.
-    Builder(const Builder& parent, Mesh* mesh)
+    // misma tolerancia y el mismo plazo que el principal. isolated: corre en
+    // otro hilo, asi que no comparte las caches (no son seguras entre hilos).
+    Builder(const Builder& parent, Mesh* mesh, bool isolated = false)
         : F(parent.F), M(*mesh), m_quality(parent.m_quality), m_modelSize(parent.m_modelSize),
           m_tol(parent.m_tol), m_weldTol(parent.m_weldTol), m_budget(parent.m_budget),
-          m_shared(parent.m_shared) {}
+          m_shared(isolated ? std::make_shared<SharedCaches>() : parent.m_shared),
+          m_localBox(parent.m_localBox), m_threads(parent.m_threads),
+          m_parallelFaces(isolated ? false : parent.m_parallelFaces), m_progress(parent.m_progress),
+          m_facesDone(parent.m_facesDone), m_facesTotal(parent.m_facesTotal) {}
 
     bool run(std::string* error, LoadStats* stats);
 
@@ -130,6 +137,20 @@ private:
     bool m_truncated = false;
     std::shared_ptr<SharedCaches> m_shared;
     BBox m_localBox;
+
+    // Carga en paralelo: piezas distintas en hilos distintos y, en una pieza
+    // grande, sus caras. Las aristas de un cascaron se preparan antes en un solo
+    // hilo (m_sharedEdges) para dibujarlas una vez.
+    int m_threads = 1;
+    bool m_parallelFaces = false;
+    bool m_emitEdges = true;
+    const std::unordered_map<int, std::vector<Vec3>>* m_sharedEdges = nullptr;
+    LoadProgress* m_progress = nullptr;
+    std::atomic<int> m_facesDoneStorage{0};
+    std::atomic<int>* m_facesDone = nullptr;
+    int m_facesTotal = 0;
+    void faceDone();
+    void emitLoopEdges(const Entity* loop, const Mat4& xf);
 
     // Se consulta una vez por cara y por instancia: basta para cortar a tiempo
     // sin encarecer los bucles internos.
@@ -461,13 +482,45 @@ void Builder::collectInstances() {
         for (const auto& placement : placements) matrices.push_back(placement.second);
         fitToAssembly(matrices);
     }
+    // Piezas distintas en paralelo cuando hay bastantes para repartir; si son
+    // pocas, cada una reparte sus caras (buildShell).
+    std::vector<int> keys;
+    std::unordered_map<int, std::size_t> keyIndex;
     for (const auto& placement : placements) {
-        if (outOfTime()) break;
-        const std::vector<int>& group = groupOf(placement.first);
-        if (uses[placement.first] > 1) {
-            emitPlaced(group, placement.second);
-        } else {
-            emitGroup(group, placement.second);
+        if (keyIndex.emplace(placement.first, keys.size()).second) keys.push_back(placement.first);
+    }
+    if (m_threads > 1 && keys.size() >= 2 * static_cast<std::size_t>(m_threads)) {
+        std::vector<std::vector<int>> groups;
+        groups.reserve(keys.size());
+        for (int key : keys) groups.push_back(groupOf(key));
+        std::vector<std::shared_ptr<Mesh>> locals(keys.size());
+        std::vector<char> truncated(keys.size(), 0);
+        parallelQueue(keys.size(), m_threads, [&](std::size_t i, int) {
+            auto local = std::make_shared<Mesh>();
+            Builder sub(*this, local.get(), true);
+            sub.emitGroup(groups[i], Mat4::identity());
+            truncated[i] = sub.m_truncated ? 1 : 0;
+            locals[i] = std::move(local);
+        });
+        std::vector<int> remaining(keys.size(), 0);
+        for (const auto& placement : placements) ++remaining[keyIndex[placement.first]];
+        for (const auto& placement : placements) {
+            const std::size_t i = keyIndex[placement.first];
+            if (locals[i]) appendTransformed(*locals[i], placement.second);
+            if (--remaining[i] == 0) locals[i].reset();  // libera la memoria cuanto antes
+        }
+        for (char t : truncated) {
+            if (t) m_truncated = true;
+        }
+    } else {
+        for (const auto& placement : placements) {
+            if (outOfTime()) break;
+            const std::vector<int>& group = groupOf(placement.first);
+            if (uses[placement.first] > 1) {
+                emitPlaced(group, placement.second);
+            } else {
+                emitGroup(group, placement.second);
+            }
         }
     }
 
@@ -657,16 +710,103 @@ void Builder::buildShell(const Entity* shell, const Mat4& xf) {
     if (!shell) return;
     const std::vector<Value>& p = shell->params();
     if (p.size() < 2 || !p[1].isList()) return;
+    std::vector<const Entity*> faces;
+    faces.reserve(p[1].items.size());
     for (const Value& v : p[1].items) {
+        if (const Entity* face = res(v)) faces.push_back(face);
+    }
+
+    if (m_parallelFaces && m_threads > 1 && faces.size() >= 64 && m_emitEdges) {
+        // Pieza grande: primero todas sus aristas en este hilo (quedan en la
+        // cache y se dibujan una vez), despues las caras repartidas en bloques
+        // contiguos, que se unen en el mismo orden.
+        for (const Entity* face : faces) {
+            const std::vector<Value>& fp = face->params();
+            if (fp.size() < 2 || !fp[1].isList()) continue;
+            for (const Value& b : fp[1].items) {
+                const Entity* bound = res(b);
+                if (!bound || bound->params().size() < 2) continue;
+                emitLoopEdges(res(bound->params()[1]), xf);
+            }
+        }
+        // Cada hilo toma la siguiente cara libre (las caras cuestan muy distinto:
+        // una placa con mil agujeros contra un cilindro) y la malla en su
+        // propia malla; despues se unen en el orden del archivo.
+        std::vector<Mesh> perFace(faces.size());
+        std::vector<char> truncated(faces.size(), 0);
+        parallelQueue(faces.size(), m_threads, [&](std::size_t i, int) {
+            Builder sub(*this, &perFace[i], true);
+            sub.m_emitEdges = false;
+            sub.m_sharedEdges = &m_edgeCache;
+            if (!sub.outOfTime()) sub.buildFace(faces[i], xf);
+            truncated[i] = sub.m_truncated ? 1 : 0;
+        });
+        for (std::size_t i = 0; i < perFace.size(); ++i) {
+            appendTransformed(perFace[i], Mat4::identity());
+            perFace[i] = Mesh();  // libera la memoria de esa cara
+            if (truncated[i]) m_truncated = true;
+        }
+        return;
+    }
+
+    for (const Entity* face : faces) {
         if (outOfTime()) return;
-        const Entity* face = res(v);
-        if (face) buildFace(face, xf);
+        buildFace(face, xf);
+    }
+}
+
+// Las aristas de un contorno, como las dibuja loopPoints, sin mallar la cara.
+void Builder::emitLoopEdges(const Entity* loop, const Mat4& xf) {
+    if (!loop) return;
+    if (loop->is("POLY_LOOP")) {
+        std::vector<Vec3> pts;
+        const std::vector<Value>& p = loop->params();
+        if (p.size() < 2 || !p[1].isList()) return;
+        for (const Value& v : p[1].items) {
+            Vec3 q;
+            if (pointOf(v, &q)) appendUnique(&pts, q, m_weldTol);
+        }
+        for (std::size_t i = 1; i < pts.size(); ++i) M.addSegment(xf.point(pts[i - 1]), xf.point(pts[i]));
+        if (pts.size() > 2) M.addSegment(xf.point(pts.back()), xf.point(pts.front()));
+        return;
+    }
+    if (!loop->is("EDGE_LOOP")) return;
+    const std::vector<Value>& p = loop->params();
+    if (p.size() < 2 || !p[1].isList()) return;
+    for (const Value& v : p[1].items) {
+        const Entity* oriented = res(v);
+        if (!oriented || oriented->params().size() < 5) continue;
+        const Entity* edge = res(oriented->params()[3]);
+        if (!edge) continue;
+        const std::vector<Vec3>* sampled = edgePoints(edge);
+        if (!sampled || sampled->size() < 2) continue;
+        if (!m_edgeEmitted.insert(edge->id).second) continue;
+        const std::vector<Value>& ep = edge->params();
+        const Entity* basis = ep.size() > 3 ? basisCurve(res(ep[3])) : nullptr;
+        const bool curved = basis && !basis->is("LINE") && !basis->is("POLYLINE");
+        for (std::size_t i = 1; i < sampled->size(); ++i) {
+            M.addSegment(xf.point((*sampled)[i - 1]), xf.point((*sampled)[i]), curved);
+        }
+        noteCircle(edge, xf);
+    }
+}
+
+void Builder::faceDone() {
+    if (!m_facesDone) return;
+    const int done = m_facesDone->fetch_add(1) + 1;
+    if (m_progress && m_facesTotal > 0) {
+        m_progress->report(300 + static_cast<int>(690.0 * std::min(done, m_facesTotal) / m_facesTotal));
     }
 }
 
 // --- curves -----------------------------------------------------------------
 
 const std::vector<Vec3>* Builder::edgePoints(const Entity* edge) {
+    if (m_sharedEdges) {
+        // Solo lectura: el hilo dueno no la toca mientras corren los demas.
+        const auto shared = m_sharedEdges->find(edge->id);
+        if (shared != m_sharedEdges->end()) return &shared->second;
+    }
     const auto cached = m_edgeCache.find(edge->id);
     if (cached != m_edgeCache.end()) return &cached->second;
 
@@ -1021,10 +1161,12 @@ bool Builder::loopPoints(const Entity* loop, std::vector<Vec3>* pts, const Mat4&
             Vec3 q;
             if (pointOf(v, &q)) appendUnique(pts, q, m_weldTol);
         }
-        for (std::size_t i = 1; i < pts->size(); ++i) {
-            M.addSegment(xf.point((*pts)[i - 1]), xf.point((*pts)[i]));
+        if (m_emitEdges) {
+            for (std::size_t i = 1; i < pts->size(); ++i) {
+                M.addSegment(xf.point((*pts)[i - 1]), xf.point((*pts)[i]));
+            }
+            if (pts->size() > 2) M.addSegment(xf.point(pts->back()), xf.point(pts->front()));
         }
-        if (pts->size() > 2) M.addSegment(xf.point(pts->back()), xf.point(pts->front()));
         return pts->size() >= 3;
     }
 
@@ -1044,7 +1186,7 @@ bool Builder::loopPoints(const Entity* loop, std::vector<Vec3>* pts, const Mat4&
         const std::vector<Vec3>* sampled = edgePoints(edge);
         if (!sampled || sampled->size() < 2) continue;
 
-        if (m_edgeEmitted.insert(edge->id).second) {
+        if (m_emitEdges && m_edgeEmitted.insert(edge->id).second) {
             const std::vector<Value>& ep = edge->params();
             const Entity* basis = ep.size() > 3 ? basisCurve(res(ep[3])) : nullptr;
             // Solo las rectas ofrecen extremos y puntos medios para medir.
@@ -1874,6 +2016,7 @@ bool Builder::addParametric(const ParamSurface& S, const std::vector<std::vector
 }
 
 void Builder::buildFace(const Entity* face, const Mat4& xf) {
+    faceDone();
     const std::size_t first = M.triangleCount();
     Surface surface;
     bool known = false;
@@ -1984,7 +2127,11 @@ void Builder::buildFaceTriangles(const Entity* face, const Mat4& xf, Surface* su
 bool Builder::run(std::string* error, LoadStats* stats) {
     detectUnits();
     estimateSize();
+    for (const auto& kv : F.entities()) {
+        if (kv.second.is("ADVANCED_FACE") || kv.second.is("FACE_SURFACE")) ++m_facesTotal;
+    }
     collectInstances();
+    if (m_progress) m_progress->report(990);
 
     if (M.empty()) {
         if (error) *error = "el archivo no contiene solidos ni superficies reconocibles";

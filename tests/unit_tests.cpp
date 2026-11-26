@@ -18,6 +18,7 @@
 #include "../src/export/pdf_writer.h"
 #include "../src/engine/measure.h"
 #include "../src/engine/nurbs.h"
+#include "../src/engine/parallel.h"
 #include "../src/engine/freeform.h"
 #include "../src/engine/surfaces.h"
 #include "../src/engine/tessellate.h"
@@ -854,6 +855,175 @@ TEST(step_mapped_item_copies_keep_features) {
         }
     }
     CHECK(matched == static_cast<int>(single.features.circles.size()));
+}
+
+// --- carga en paralelo --------------------------------------------------------
+
+namespace {
+
+// Dos mallas iguales salvo redondeo en el ultimo bit (las copias se renormalizan).
+bool sameMesh(const stp::Mesh& a, const stp::Mesh& b, std::string* why) {
+    auto fail = [&](const char* what) {
+        *why = what;
+        return false;
+    };
+    if (a.positions.size() != b.positions.size()) return fail("vertices");
+    if (a.indices != b.indices) return fail("indices");
+    if (a.edgeLines.size() != b.edgeLines.size() || a.edgeCurve != b.edgeCurve) return fail("aristas");
+    if (a.faces != b.faces || a.facesFailed != b.facesFailed || a.solids != b.solids) return fail("contadores");
+    if (a.features.faces.size() != b.features.faces.size()) return fail("caras");
+    if (a.features.circles.size() != b.features.circles.size()) return fail("circulos");
+    for (std::size_t i = 0; i < a.positions.size(); ++i) {
+        if (stp::distance(a.positions[i], b.positions[i]) > 1e-9) return fail("posicion");
+        if (stp::distance(a.normals[i], b.normals[i]) > 1e-9) return fail("normal");
+    }
+    for (std::size_t i = 0; i < a.edgeLines.size(); ++i) {
+        if (stp::distance(a.edgeLines[i], b.edgeLines[i]) > 1e-9) return fail("punto de arista");
+    }
+    for (std::size_t i = 0; i < a.features.faces.size(); ++i) {
+        const stp::FaceFeature& x = a.features.faces[i];
+        const stp::FaceFeature& y = b.features.faces[i];
+        if (x.firstTriangle != y.firstTriangle || x.triangleCount != y.triangleCount || x.kind != y.kind) {
+            return fail("rango de cara");
+        }
+    }
+    for (std::size_t i = 0; i < a.features.circles.size(); ++i) {
+        if (stp::distance(a.features.circles[i].center, b.features.circles[i].center) > 1e-9) {
+            return fail("centro de circulo");
+        }
+    }
+    return true;
+}
+
+void checkParallelMatchesSerial(const char* path) {
+    const std::string text = readText(path);
+    stp::setLoadThreads(1);
+    stp::Mesh serial;
+    CHECK(loadStepText(text, &serial));
+    stp::setLoadThreads(4);
+    stp::Mesh parallel;
+    CHECK(loadStepText(text, &parallel));
+    stp::setLoadThreads(0);
+    std::string why;
+    const bool same = sameMesh(serial, parallel, &why);
+    if (!same) std::printf("    %s: distinto en %s\n", path, why.c_str());
+    CHECK(same);
+    CHECK(serial.triangleCount() > 0);
+}
+
+}  // namespace
+
+// Una pieza con 78 caras: las caras se mallan repartidas entre hilos.
+TEST(step_parallel_faces_match_serial) {
+    checkParallelMatchesSerial("tests/samples/placa_perforada.stp");
+}
+
+// Doce piezas distintas: cada pieza en un hilo.
+TEST(step_parallel_parts_match_serial) {
+    checkParallelMatchesSerial("tests/samples/varias_piezas.stp");
+}
+
+// El lector reparte un archivo grande en bloques: mismas entidades que leido
+// de corrido. Se arma un archivo de mas de 1 MB repitiendo una pieza con
+// numeros nuevos y textos con ';' para probar los cortes.
+TEST(step_parallel_parse_matches_serial) {
+    std::string big = readText("tests/samples/placa_perforada.stp");
+    const std::size_t data = big.find("DATA;") + 5;
+    const std::size_t end = big.find("ENDSEC;", data);
+    const std::string body = big.substr(data, end - data);
+    std::string extra;
+    for (int copy = 1; copy <= 10; ++copy) {
+        std::string shifted;
+        for (std::size_t i = 0; i < body.size(); ++i) {
+            if (body[i] == '#' && i + 1 < body.size() && std::isdigit(static_cast<unsigned char>(body[i + 1]))) {
+                std::size_t j = i + 1;
+                long id = 0;
+                while (j < body.size() && std::isdigit(static_cast<unsigned char>(body[j]))) id = id * 10 + (body[j++] - '0');
+                shifted += "#" + std::to_string(id + copy * 100000);
+                i = j - 1;
+            } else {
+                shifted.push_back(body[i]);
+            }
+        }
+        extra += "#" + std::to_string(copy * 100000 + 99999) + "=PRODUCT('a;b','x;y','',());\n" + shifted;
+    }
+    big.insert(end, extra);
+    CHECK(big.size() > (1u << 20));
+
+    stp::setLoadThreads(1);
+    stp::StepFile serial;
+    std::string error;
+    CHECK(serial.parse(big.data(), big.size(), &error));
+    stp::setLoadThreads(4);
+    stp::StepFile parallel;
+    CHECK(parallel.parse(big.data(), big.size(), &error));
+    stp::setLoadThreads(0);
+    CHECK(serial.entities().size() == parallel.entities().size());
+    CHECK(serial.schema() == parallel.schema());
+    bool same = true;
+    for (const auto& kv : serial.entities()) {
+        const stp::Entity* other = parallel.get(kv.first);
+        if (!other || other->type != kv.second.type || other->parts.size() != kv.second.parts.size()) {
+            same = false;
+            break;
+        }
+    }
+    CHECK(same);
+    const stp::Entity* product = parallel.get(399999);
+    CHECK(product != nullptr && product->params().size() > 1 && product->params()[0].text == "a;b");
+}
+
+// El indice de seleccion armado con varios hilos responde igual que el de uno.
+TEST(pick_index_parallel_build_matches_serial) {
+    stp::Mesh mesh;
+    const int n = 250;  // 2 * 250 * 250 = 125000 triangulos, por encima del umbral
+    for (int j = 0; j <= n; ++j) {
+        for (int i = 0; i <= n; ++i) {
+            const double x = i, y = j, z = 3.0 * std::sin(i * 0.1) * std::cos(j * 0.07);
+            mesh.addVertex(stp::Vec3(x, y, z), stp::Vec3(0, 0, 1));
+        }
+    }
+    for (int j = 0; j < n; ++j) {
+        for (int i = 0; i < n; ++i) {
+            const std::uint32_t a = j * (n + 1) + i, b = a + 1, c = a + n + 1, d = c + 1;
+            mesh.addTriangle(a, b, d);
+            mesh.addTriangle(a, d, c);
+        }
+    }
+    stp::setLoadThreads(1);
+    stp::PickIndex serial;
+    serial.build(mesh);
+    stp::setLoadThreads(4);
+    stp::PickIndex parallel;
+    parallel.build(mesh);
+    stp::setLoadThreads(0);
+    std::mt19937 rng(3);
+    std::uniform_real_distribution<double> pos(0.5, n - 0.5);
+    int same = 0;
+    for (int k = 0; k < 200; ++k) {
+        stp::Ray ray;
+        ray.origin = stp::Vec3(pos(rng), pos(rng), 50.0);
+        ray.dir = stp::Vec3(0, 0, -1);
+        ray.ortho = true;
+        double t1 = 0, t2 = 0;
+        int tri1 = -1, tri2 = -1;
+        const bool h1 = serial.raycast(mesh, ray, &t1, &tri1);
+        const bool h2 = parallel.raycast(mesh, ray, &t2, &tri2);
+        if (h1 && h2 && tri1 == tri2 && t1 == t2) ++same;
+    }
+    CHECK(same == 200);
+}
+
+// El avance llega al final y nunca retrocede.
+TEST(step_load_progress_reaches_the_end) {
+    stp::LoadProgress progress;
+    {
+        stp::LoadProgressScope scope(&progress);
+        stp::Mesh mesh;
+        CHECK(loadStepText(readText("tests/samples/placa_perforada.stp"), &mesh));
+    }
+    CHECK(progress.permille.load() >= 990);
+    CHECK(stp::currentLoadProgress() == nullptr);
 }
 
 // Sin estructura de producto se dibuja toda representacion suelta.

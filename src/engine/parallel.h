@@ -14,6 +14,30 @@ namespace stp {
 void setLoadThreads(int threads);
 int loadThreads();
 
+// Avance de una carga en milesimas, para mostrarlo mientras se espera. Lo
+// escriben los hilos que cargan; lo lee la ventana. Solo avanza.
+struct LoadProgress {
+    std::atomic<int> permille{0};
+    void report(int value) {
+        int seen = permille.load();
+        while (value > seen && !permille.compare_exchange_weak(seen, value)) {
+        }
+    }
+};
+
+// Mientras vive, las cargas que haga este hilo informan su avance a progress.
+class LoadProgressScope {
+public:
+    explicit LoadProgressScope(LoadProgress* progress);
+    ~LoadProgressScope();
+    LoadProgressScope(const LoadProgressScope&) = delete;
+    LoadProgressScope& operator=(const LoadProgressScope&) = delete;
+
+private:
+    LoadProgress* m_previous;
+};
+LoadProgress* currentLoadProgress();
+
 // Reparte [0, count) en bloques contiguos entre hasta `threads` hilos (el que
 // llama hace uno). body(begin, end, worker) con worker en [0, hilos).
 template <typename Fn>

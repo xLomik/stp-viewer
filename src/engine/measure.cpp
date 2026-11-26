@@ -6,6 +6,9 @@
 #include <map>
 #include <unordered_map>
 #include <unordered_set>
+#include <thread>
+
+#include "parallel.h"
 
 namespace stp {
 namespace {
@@ -222,70 +225,88 @@ bool rayTriangle(const Ray& ray, const Vec3& a, const Vec3& b, const Vec3& c, do
 void PickIndex::build(const Mesh& mesh) {
     m_size = std::max(1e-9, mesh.bounds.valid() ? mesh.bounds.diagonal() : 1.0);
 
-    m_triangles.build(mesh.triangleCount(), [&](std::size_t i, Vec3* lo, Vec3* hi) {
-        BBox box;
-        for (int k = 0; k < 3; ++k) box.add(mesh.positions[mesh.indices[3 * i + k]]);
-        *lo = box.lo;
-        *hi = box.hi;
-    });
-    m_segments.build(mesh.edgeLines.size() / 2, [&](std::size_t i, Vec3* lo, Vec3* hi) {
-        BBox box;
-        box.add(mesh.edgeLines[2 * i]);
-        box.add(mesh.edgeLines[2 * i + 1]);
-        *lo = box.lo;
-        *hi = box.hi;
-    });
-
-    // Puntos notables: extremos y medios de rectas y arcos, centros y cuadrantes.
-    m_snapPoints.clear();
-    const double quantum = m_size * 1e-9;
-    std::unordered_set<PointKey, PointKeyHash> seen;
-    auto add = [&](const Vec3& p, SnapKind kind, int segment, int circle) {
-        const PointKey key{std::llround(p.x / quantum), std::llround(p.y / quantum),
-                           std::llround(p.z / quantum), static_cast<int>(kind)};
-        if (!seen.insert(key).second) return;
-        m_snapPoints.push_back({p, kind, segment, circle});
+    // Los cuatro arboles son independientes: se arman a la vez, cada uno en un
+    // hilo, mientras la ventana sigue mostrando "Cargando".
+    auto buildTriangles = [&]() {
+        m_triangles.build(mesh.triangleCount(), [&](std::size_t i, Vec3* lo, Vec3* hi) {
+            BBox box;
+            for (int k = 0; k < 3; ++k) box.add(mesh.positions[mesh.indices[3 * i + k]]);
+            *lo = box.lo;
+            *hi = box.hi;
+        });
     };
-    const std::size_t segments = mesh.edgeLines.size() / 2;
-    for (std::size_t i = 0; i < segments; ++i) {
-        if (i < mesh.edgeCurve.size() && mesh.edgeCurve[i]) continue;
-        const Vec3& a = mesh.edgeLines[2 * i];
-        const Vec3& b = mesh.edgeLines[2 * i + 1];
-        add(a, SnapKind::Endpoint, static_cast<int>(i), -1);
-        add(b, SnapKind::Endpoint, static_cast<int>(i), -1);
-    }
-    for (std::size_t i = 0; i < segments; ++i) {
-        if (i < mesh.edgeCurve.size() && mesh.edgeCurve[i]) continue;
-        add((mesh.edgeLines[2 * i] + mesh.edgeLines[2 * i + 1]) * 0.5, SnapKind::Midpoint,
-            static_cast<int>(i), -1);
-    }
-    for (std::size_t i = 0; i < mesh.features.circles.size(); ++i) {
-        const CircleFeature& c = mesh.features.circles[i];
-        const int index = static_cast<int>(i);
-        add(c.center, SnapKind::Center, -1, index);
-        if (!c.full()) {
-            add(c.pointAt(c.startAngle), SnapKind::Endpoint, -1, index);
-            add(c.pointAt(c.startAngle + c.sweep), SnapKind::Endpoint, -1, index);
-            add(c.pointAt(c.startAngle + c.sweep * 0.5), SnapKind::Midpoint, -1, index);
+    auto buildSegments = [&]() {
+        m_segments.build(mesh.edgeLines.size() / 2, [&](std::size_t i, Vec3* lo, Vec3* hi) {
+            BBox box;
+            box.add(mesh.edgeLines[2 * i]);
+            box.add(mesh.edgeLines[2 * i + 1]);
+            *lo = box.lo;
+            *hi = box.hi;
+        });
+    };
+    auto buildPoints = [&]() {
+        // Puntos notables: extremos y medios de rectas y arcos, centros y cuadrantes.
+        m_snapPoints.clear();
+        const double quantum = m_size * 1e-9;
+        std::unordered_set<PointKey, PointKeyHash> seen;
+        auto add = [&](const Vec3& p, SnapKind kind, int segment, int circle) {
+            const PointKey key{std::llround(p.x / quantum), std::llround(p.y / quantum),
+                               std::llround(p.z / quantum), static_cast<int>(kind)};
+            if (!seen.insert(key).second) return;
+            m_snapPoints.push_back({p, kind, segment, circle});
+        };
+        const std::size_t segments = mesh.edgeLines.size() / 2;
+        for (std::size_t i = 0; i < segments; ++i) {
+            if (i < mesh.edgeCurve.size() && mesh.edgeCurve[i]) continue;
+            const Vec3& a = mesh.edgeLines[2 * i];
+            const Vec3& b = mesh.edgeLines[2 * i + 1];
+            add(a, SnapKind::Endpoint, static_cast<int>(i), -1);
+            add(b, SnapKind::Endpoint, static_cast<int>(i), -1);
         }
-        Vec3 e1, e2;
-        quadrantAxes(c, &e1, &e2);
-        const Vec3 quadrants[4] = {c.center + e1 * c.radius, c.center + e2 * c.radius,
-                                   c.center - e1 * c.radius, c.center - e2 * c.radius};
-        for (const Vec3& q : quadrants) {
-            if (inArc(c, q, m_size * 1e-9)) add(q, SnapKind::Quadrant, -1, index);
+        for (std::size_t i = 0; i < segments; ++i) {
+            if (i < mesh.edgeCurve.size() && mesh.edgeCurve[i]) continue;
+            add((mesh.edgeLines[2 * i] + mesh.edgeLines[2 * i + 1]) * 0.5, SnapKind::Midpoint,
+                static_cast<int>(i), -1);
         }
+        for (std::size_t i = 0; i < mesh.features.circles.size(); ++i) {
+            const CircleFeature& c = mesh.features.circles[i];
+            const int index = static_cast<int>(i);
+            add(c.center, SnapKind::Center, -1, index);
+            if (!c.full()) {
+                add(c.pointAt(c.startAngle), SnapKind::Endpoint, -1, index);
+                add(c.pointAt(c.startAngle + c.sweep), SnapKind::Endpoint, -1, index);
+                add(c.pointAt(c.startAngle + c.sweep * 0.5), SnapKind::Midpoint, -1, index);
+            }
+            Vec3 e1, e2;
+            quadrantAxes(c, &e1, &e2);
+            const Vec3 quadrants[4] = {c.center + e1 * c.radius, c.center + e2 * c.radius,
+                                       c.center - e1 * c.radius, c.center - e2 * c.radius};
+            for (const Vec3& q : quadrants) {
+                if (inArc(c, q, m_size * 1e-9)) add(q, SnapKind::Quadrant, -1, index);
+            }
+        }
+        m_circles.build(mesh.features.circles.size(), [&](std::size_t i, Vec3* lo, Vec3* hi) {
+            const CircleFeature& c = mesh.features.circles[i];
+            const Vec3 r(c.radius, c.radius, c.radius);
+            *lo = c.center - r;
+            *hi = c.center + r;
+        });
+        m_points.build(m_snapPoints.size(), [&](std::size_t i, Vec3* lo, Vec3* hi) {
+            *lo = m_snapPoints[i].point;
+            *hi = m_snapPoints[i].point;
+        });
+    };
+    if (loadThreads() > 1 && mesh.triangleCount() > 20000) {
+        std::thread segments(buildSegments);
+        std::thread points(buildPoints);
+        buildTriangles();
+        segments.join();
+        points.join();
+    } else {
+        buildTriangles();
+        buildSegments();
+        buildPoints();
     }
-    m_circles.build(mesh.features.circles.size(), [&](std::size_t i, Vec3* lo, Vec3* hi) {
-        const CircleFeature& c = mesh.features.circles[i];
-        const Vec3 r(c.radius, c.radius, c.radius);
-        *lo = c.center - r;
-        *hi = c.center + r;
-    });
-    m_points.build(m_snapPoints.size(), [&](std::size_t i, Vec3* lo, Vec3* hi) {
-        *lo = m_snapPoints[i].point;
-        *hi = m_snapPoints[i].point;
-    });
 }
 
 bool PickIndex::raycast(const Mesh& mesh, const Ray& ray, double* t, int* triangle) const {
