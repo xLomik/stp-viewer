@@ -116,6 +116,7 @@ private:
 
     void estimateSize();
     void collectInstances();
+    void emitGroup(const std::vector<int>& group, const Mat4& xf);
     void emitRepresentation(const Entity* rep, const Mat4& xf, int depth);
     void emitItem(const Entity* item, const Mat4& xf, int depth);
     void buildShell(const Entity* shell, const Mat4& xf);
@@ -211,44 +212,61 @@ void Builder::estimateSize() {
 
 // --- assembly structure -----------------------------------------------------
 
+// Estructura del ensamble. Tres clases de enlace entre representaciones:
+//  - REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION: rep_1 es un componente
+//    colocado dentro de rep_2 (arista dirigida, con matriz).
+//  - (SHAPE_)REPRESENTATION_RELATIONSHIP sin transformacion: dos
+//    representaciones de la misma pieza (Creo une asi la forma de la pieza con
+//    su B-rep). No tiene direccion: se recorre en ambos sentidos.
+//  - MAPPED_ITEM dentro de una representacion (lo resuelve emitItem).
+// Las raices son las representaciones de los PRODUCT_DEFINITION que no son
+// componente de nadie; asi no entran como raiz las representaciones de
+// propiedades (PROPERTY_DEFINITION) ni las piezas que ya se colocan dentro de
+// un ensamble. Sin estructura de producto se usa la regla anterior.
 void Builder::collectInstances() {
     struct Link {
         int child = 0;
         Mat4 xf;
     };
     std::unordered_map<int, std::vector<Link>> children;
+    std::unordered_map<int, std::vector<int>> sameShape;
     std::unordered_set<int> isChild;
-    std::unordered_set<int> repIds;
+    std::vector<int> repIds;
 
     for (const auto& kv : F.entities()) {
         const Entity& e = kv.second;
         if (e.type.find("SHAPE_REPRESENTATION") != std::string::npos ||
             e.type.find("SHAPE_MODEL") != std::string::npos) {
-            if (e.params().size() >= 2 && e.params()[1].isList()) repIds.insert(e.id);
+            if (e.params().size() >= 2 && e.params()[1].isList()) repIds.push_back(e.id);
         }
     }
+    std::sort(repIds.begin(), repIds.end());
 
     for (const auto& kv : F.entities()) {
         const Entity& e = kv.second;
         const std::vector<Value>* rel = e.part("REPRESENTATION_RELATIONSHIP");
+        if (!rel && e.parts.size() == 1 && e.is("SHAPE_REPRESENTATION_RELATIONSHIP")) rel = &e.params();
         if (!rel || rel->size() < 4) continue;
         const Value& r1 = (*rel)[2];
         const Value& r2 = (*rel)[3];
-        if (!r1.isRef() || !r2.isRef()) continue;
+        if (!r1.isRef() || !r2.isRef() || r1.ref == r2.ref) continue;
 
-        Mat4 xf;
         const std::vector<Value>* trans = e.part("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION");
-        if (trans && !trans->empty()) {
-            const Entity* op = res((*trans)[0]);
-            if (op) {
-                const std::vector<Value>* idt = op->part("ITEM_DEFINED_TRANSFORMATION");
-                if (idt && idt->size() >= 4) {
-                    Frame from, to;
-                    const bool okFrom = frameOf((*idt)[2], &from);
-                    const bool okTo = frameOf((*idt)[3], &to);
-                    if (okFrom && okTo) {
-                        xf = frameToMatrix(to) * inverseRigid(frameToMatrix(from));
-                    }
+        if (!trans || trans->empty()) {
+            sameShape[r1.ref].push_back(r2.ref);
+            sameShape[r2.ref].push_back(r1.ref);
+            continue;
+        }
+        Mat4 xf;
+        const Entity* op = res((*trans)[0]);
+        if (op) {
+            const std::vector<Value>* idt = op->part("ITEM_DEFINED_TRANSFORMATION");
+            if (idt && idt->size() >= 4) {
+                Frame from, to;
+                const bool okFrom = frameOf((*idt)[2], &from);
+                const bool okTo = frameOf((*idt)[3], &to);
+                if (okFrom && okTo) {
+                    xf = frameToMatrix(to) * inverseRigid(frameToMatrix(from));
                 }
             }
         }
@@ -257,32 +275,97 @@ void Builder::collectInstances() {
         isChild.insert(r1.ref);
     }
 
+    // Grupo de representaciones de una misma pieza (cierre por sameShape),
+    // ordenado; el primero sirve de clave.
+    std::unordered_map<int, std::vector<int>> groupCache;
+    auto groupOf = [&](int rep) -> const std::vector<int>& {
+        const auto hit = groupCache.find(rep);
+        if (hit != groupCache.end()) return hit->second;
+        std::vector<int> group{rep};
+        std::unordered_set<int> seen{rep};
+        for (std::size_t i = 0; i < group.size() && group.size() < 64; ++i) {
+            const auto it = sameShape.find(group[i]);
+            if (it == sameShape.end()) continue;
+            for (int other : it->second) {
+                if (seen.insert(other).second) group.push_back(other);
+            }
+        }
+        std::sort(group.begin(), group.end());
+        for (int member : group) groupCache[member] = group;
+        return groupCache[rep];
+    };
+
+    // Raices segun la estructura de producto.
+    std::unordered_set<int> componentDefs;
+    for (const auto& kv : F.entities()) {
+        const Entity& e = kv.second;
+        const std::vector<Value>* use = e.part("NEXT_ASSEMBLY_USAGE_OCCURRENCE");
+        if (!use) use = e.part("ASSEMBLY_COMPONENT_USAGE");
+        if (use && use->size() > 4 && (*use)[4].isRef()) componentDefs.insert((*use)[4].ref);
+    }
     std::vector<int> roots;
-    for (int id : repIds) {
-        if (!isChild.count(id)) roots.push_back(id);
+    for (const auto& kv : F.entities()) {
+        const Entity& sdr = kv.second;
+        if (!sdr.is("SHAPE_DEFINITION_REPRESENTATION") || sdr.params().size() < 2) continue;
+        const Value& rep = sdr.params()[1];
+        const Entity* pds = res(sdr.params()[0]);
+        if (!rep.isRef() || !pds || !pds->is("PRODUCT_DEFINITION_SHAPE")) continue;
+        const std::vector<Value>& pp = pds->params();
+        const Entity* def = pp.size() > 2 ? res(pp[2]) : nullptr;
+        // La forma de una colocacion (NAUO) o de un aspecto no es un producto.
+        if (!def || def->type.compare(0, 18, "PRODUCT_DEFINITION") != 0) continue;
+        if (componentDefs.count(def->id)) continue;
+        roots.push_back(rep.ref);
+    }
+
+    if (roots.empty()) {
+        // Sin productos: toda representacion que no este colocada en otra,
+        // salvo las de propiedades y las que son otra forma de una pieza que
+        // si esta colocada.
+        std::unordered_set<int> propertyReps;
+        for (const auto& kv : F.entities()) {
+            const Entity& sdr = kv.second;
+            if (!sdr.is("SHAPE_DEFINITION_REPRESENTATION") || sdr.params().size() < 2) continue;
+            const Entity* def = res(sdr.params()[0]);
+            if (def && def->is("PROPERTY_DEFINITION") && sdr.params()[1].isRef()) {
+                propertyReps.insert(sdr.params()[1].ref);
+            }
+        }
+        for (int id : repIds) {
+            if (isChild.count(id) || propertyReps.count(id)) continue;
+            bool placed = false;
+            for (int member : groupOf(id)) placed = placed || isChild.count(member) > 0;
+            if (!placed) roots.push_back(id);
+        }
+        if (roots.empty()) roots = repIds;
     }
     std::sort(roots.begin(), roots.end());
 
-    if (roots.empty() && !repIds.empty()) {
-        roots.assign(repIds.begin(), repIds.end());
-        std::sort(roots.begin(), roots.end());
+    // Recorrido: cada grupo colocado con su matriz.
+    struct Pending {
+        int rep;
+        Mat4 xf;
+        int depth;
+    };
+    std::vector<Pending> pending;
+    std::unordered_set<int> rootGroups;
+    for (auto it = roots.rbegin(); it != roots.rend(); ++it) {
+        // Dos representaciones de la misma pieza raiz se dibujan una vez.
+        if (rootGroups.insert(groupOf(*it).front()).second) pending.push_back({*it, Mat4::identity(), 0});
     }
-
-    std::vector<std::pair<int, Mat4>> stack;
-    for (int id : roots) stack.emplace_back(id, Mat4::identity());
-
-    std::vector<std::pair<int, Mat4>> pending = stack;
     int guard = 0;
     while (!pending.empty() && guard++ < kMaxInstances && !outOfTime()) {
-        const auto cur = pending.back();
+        const Pending cur = pending.back();
         pending.pop_back();
-        const Entity* rep = F.get(cur.first);
-        if (!rep) continue;
-        emitRepresentation(rep, cur.second, 0);
-        const auto it = children.find(cur.first);
-        if (it == children.end()) continue;
-        for (const Link& link : it->second) {
-            pending.emplace_back(link.child, cur.second * link.xf);
+        const std::vector<int> group = groupOf(cur.rep);
+        emitGroup(group, cur.xf);
+        if (cur.depth >= kMaxDepth) continue;
+        for (auto member = group.rbegin(); member != group.rend(); ++member) {
+            const auto it = children.find(*member);
+            if (it == children.end()) continue;
+            for (auto link = it->second.rbegin(); link != it->second.rend(); ++link) {
+                pending.push_back({link->child, cur.xf * link->xf, cur.depth + 1});
+            }
         }
     }
 
@@ -299,6 +382,22 @@ void Builder::collectInstances() {
     if (M.empty()) {
         for (const Entity* shell : F.byType("CLOSED_SHELL")) emitItem(shell, Mat4::identity(), 0);
         for (const Entity* shell : F.byType("OPEN_SHELL")) emitItem(shell, Mat4::identity(), 0);
+    }
+}
+
+// Los elementos de todas las representaciones de una pieza, cada uno una vez
+// (la forma de la pieza y su B-rep suelen nombrar el mismo solido).
+void Builder::emitGroup(const std::vector<int>& group, const Mat4& xf) {
+    std::unordered_set<int> done;
+    for (int id : group) {
+        const Entity* rep = F.get(id);
+        if (!rep || ++m_instances > kMaxInstances) continue;
+        const std::vector<Value>& p = rep->params();
+        if (p.size() < 2 || !p[1].isList()) continue;
+        for (const Value& item : p[1].items) {
+            if (item.isRef() && !done.insert(item.ref).second) continue;
+            emitItem(res(item), xf, 0);
+        }
     }
 }
 

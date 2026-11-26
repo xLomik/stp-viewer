@@ -676,6 +676,74 @@ TEST(features_step_repeated_instance_keeps_circles_and_edges) {
     CHECK(twice.edgeLines.size() == 2 * single.edgeLines.size());
 }
 
+// Ensamble al estilo de Creo: la pieza se describe con una forma propia unida
+// a su B-rep por una SHAPE_REPRESENTATION_RELATIONSHIP simple, el solido se
+// repite en una representacion de propiedades, y el ensamble coloca dos copias.
+TEST(step_creo_style_assembly_places_each_copy_once) {
+    std::string text = readText("tests/samples/caja.stp");
+    const std::string sdr = "#169=SHAPE_DEFINITION_REPRESENTATION(#168,#160);";
+    const std::size_t at = text.find(sdr);
+    CHECK(at != std::string::npos);
+    if (at == std::string::npos) return;
+    text.replace(at, sdr.size(), "#169=SHAPE_DEFINITION_REPRESENTATION(#168,#9001);");
+    const std::string extra =
+        "#9001=SHAPE_REPRESENTATION('',(#9020),#155);\n"
+        "#9002=SHAPE_REPRESENTATION_RELATIONSHIP('','',#9001,#160);\n"
+        "#9003=SHAPE_ASPECT('','solid data',#168,.F.);\n"
+        "#9004=PROPERTY_DEFINITION('','shape for solid data',#9003);\n"
+        "#9005=SHAPE_REPRESENTATION('',(#150),#155);\n"
+        "#9006=SHAPE_DEFINITION_REPRESENTATION(#9004,#9005);\n"
+        "#9010=PRODUCT('asm','asm','',(#163));\n"
+        "#9011=PRODUCT_DEFINITION_FORMATION_WITH_SPECIFIED_SOURCE('','',#9010,.NOT_KNOWN.);\n"
+        "#9012=PRODUCT_DEFINITION('design','',#9011,#166);\n"
+        "#9013=PRODUCT_DEFINITION_SHAPE('','',#9012);\n"
+        "#9014=SHAPE_REPRESENTATION('',(#9020,#9021,#9022),#155);\n"
+        "#9015=SHAPE_DEFINITION_REPRESENTATION(#9013,#9014);\n"
+        "#9020=AXIS2_PLACEMENT_3D('',#9030,#9031,#9032);\n"
+        "#9021=AXIS2_PLACEMENT_3D('',#9030,#9031,#9032);\n"
+        "#9022=AXIS2_PLACEMENT_3D('',#9033,#9031,#9032);\n"
+        "#9030=CARTESIAN_POINT('',(0.,0.,0.));\n"
+        "#9031=DIRECTION('',(0.,0.,1.));\n"
+        "#9032=DIRECTION('',(1.,0.,0.));\n"
+        "#9033=CARTESIAN_POINT('',(100.,0.,0.));\n"
+        "#9040=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#9012,#167,$);\n"
+        "#9041=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','','',#9012,#167,$);\n"
+        "#9042=PRODUCT_DEFINITION_SHAPE('','',#9040);\n"
+        "#9043=PRODUCT_DEFINITION_SHAPE('','',#9041);\n"
+        "#9044=ITEM_DEFINED_TRANSFORMATION('','',#9020,#9021);\n"
+        "#9045=ITEM_DEFINED_TRANSFORMATION('','',#9020,#9022);\n"
+        "#9046=(REPRESENTATION_RELATIONSHIP('','',#9001,#9014)"
+        "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#9044)SHAPE_REPRESENTATION_RELATIONSHIP());\n"
+        "#9047=(REPRESENTATION_RELATIONSHIP('','',#9001,#9014)"
+        "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#9045)SHAPE_REPRESENTATION_RELATIONSHIP());\n"
+        "#9048=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#9046,#9042);\n"
+        "#9049=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#9047,#9043);\n";
+    text.insert(text.find("ENDSEC;", text.find("DATA;")), extra);
+
+    stp::Mesh single;
+    CHECK(loadStepText(readText("tests/samples/caja.stp"), &single));
+    stp::Mesh mesh;
+    CHECK(loadStepText(text, &mesh));
+    CHECK(mesh.solids == 2);
+    CHECK(mesh.triangleCount() == 2 * single.triangleCount());
+    CHECK_NEAR(mesh.bounds.size().x, single.bounds.size().x + 100.0, 1e-6);
+    CHECK_NEAR(mesh.bounds.size().y, single.bounds.size().y, 1e-6);
+}
+
+// Sin estructura de producto se dibuja toda representacion suelta.
+TEST(step_without_products_draws_loose_representation) {
+    std::string text = readText("tests/samples/caja.stp");
+    const std::string sdr = "#169=SHAPE_DEFINITION_REPRESENTATION(#168,#160);";
+    const std::size_t at = text.find(sdr);
+    CHECK(at != std::string::npos);
+    if (at == std::string::npos) return;
+    text.erase(at, sdr.size());
+    stp::Mesh mesh;
+    CHECK(loadStepText(text, &mesh));
+    CHECK(mesh.solids == 1);
+    CHECK(mesh.triangleCount() > 0);
+}
+
 TEST(features_step_units_inch) {
     std::string text = readText("tests/samples/caja.stp");
     const std::string mm = "( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) )";
