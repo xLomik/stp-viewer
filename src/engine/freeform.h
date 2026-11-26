@@ -40,6 +40,9 @@ public:
 
     Vec3 point(double u, double v) const { return evalRaw(wrapU(u), wrapV(v)); }
     void derivatives(double u, double v, Vec3* su, Vec3* sv) const;
+    // Punto y primeras derivadas juntos. Por defecto, diferencias centrales;
+    // las NURBS las calculan exactas en una sola pasada.
+    virtual void evalDerivs(double u, double v, Vec3* p, Vec3* su, Vec3* sv) const;
     // Normal unitaria Su x Sv; junto a un polo se toma un poco hacia dentro.
     Vec3 normal(double u, double v) const;
     // (u,v) del punto de la superficie mas cercano a p. hint, si lo hay, es el
@@ -65,8 +68,13 @@ protected:
     // Gauss-Newton desde uv; devuelve el (u,v) sin envolver y la distancia.
     Vec2 refine(const Vec3& p, Vec2 uv, double* dist) const;
     // Muestras para arrancar la inversion sin pista (solo dominios finitos).
-    void buildSeeds(int nu, int nv);
-    std::vector<Vec3> m_seeds;
+    // Se calculan la primera vez que hacen falta.
+    void useSeeds(int nu, int nv) {
+        m_seedU = nu;
+        m_seedV = nv;
+    }
+    const std::vector<Vec3>& seeds() const;
+    mutable std::vector<Vec3> m_seeds;
     int m_seedU = 0, m_seedV = 0;
 };
 

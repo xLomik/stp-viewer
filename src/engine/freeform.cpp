@@ -167,9 +167,10 @@ public:
         if (closedU()) uPeriod = uHi - uLo;
         if (closedV()) vPeriod = vHi - vLo;
 
-        const int nu = std::max(8, std::min(40, 3 * (s.countU - s.degreeU) + 6));
-        const int nv = std::max(8, std::min(40, 3 * (s.countV - s.degreeV) + 6));
-        buildSeeds(nu, nv);
+        // Unas cuantas muestras por tramo de la B-spline.
+        const int nu = std::max(6, std::min(32, 2 * (s.countU - s.degreeU) + 4));
+        const int nv = std::max(6, std::min(32, 2 * (s.countV - s.degreeV) + 4));
+        useSeeds(nu, nv);
     }
 
 protected:
@@ -201,7 +202,67 @@ protected:
         return Vec3(x / w, y / w, z / w);
     }
 
+public:
+    void evalDerivs(double u, double v, Vec3* p, Vec3* su, Vec3* sv) const override {
+        if (!m_fast) {
+            ParamSurface::evalDerivs(u, v, p, su, sv);
+            return;
+        }
+        u = wrapU(u);
+        v = wrapV(v);
+        const int pu = m_s.degreeU, pv = m_s.degreeV;
+        const int spU = findSpan(m_s.knotsU, pu, m_s.countU, u);
+        const int spV = findSpan(m_s.knotsV, pv, m_s.countV, v);
+        double Nu[kMaxDegree + 1], Nv[kMaxDegree + 1], dNu[kMaxDegree + 1], dNv[kMaxDegree + 1];
+        basisWithDerivative(m_s.knotsU, spU, pu, u, Nu, dNu);
+        basisWithDerivative(m_s.knotsV, spV, pv, v, Nv, dNv);
+        // A = suma N w P, w = suma N w, y sus derivadas en u y en v.
+        double A[4] = {0, 0, 0, 0}, Au[4] = {0, 0, 0, 0}, Av[4] = {0, 0, 0, 0};
+        for (int i = 0; i <= pu; ++i) {
+            const std::size_t row = static_cast<std::size_t>(spU - pu + i) * m_s.countV;
+            double r[4] = {0, 0, 0, 0}, rv[4] = {0, 0, 0, 0};
+            for (int j = 0; j <= pv; ++j) {
+                const double* c = &m_hw[4 * (row + spV - pv + j)];
+                for (int k = 0; k < 4; ++k) {
+                    r[k] += Nv[j] * c[k];
+                    rv[k] += dNv[j] * c[k];
+                }
+            }
+            for (int k = 0; k < 4; ++k) {
+                A[k] += Nu[i] * r[k];
+                Au[k] += dNu[i] * r[k];
+                Av[k] += Nu[i] * rv[k];
+            }
+        }
+        const double w = std::fabs(A[3]) > 1e-300 ? A[3] : 1.0;
+        const Vec3 S(A[0] / w, A[1] / w, A[2] / w);
+        *p = S;
+        *su = (Vec3(Au[0], Au[1], Au[2]) - S * Au[3]) * (1.0 / w);
+        *sv = (Vec3(Av[0], Av[1], Av[2]) - S * Av[3]) * (1.0 / w);
+    }
+
 private:
+    // Funciones base y sus primeras derivadas en t (The NURBS Book, A2.3).
+    static void basisWithDerivative(const std::vector<double>& knots, int span, int degree, double t,
+                                    double* N, double* dN) {
+        basisFunctions(knots, span, degree, t, N);
+        double lower[kMaxDegree + 1];
+        basisFunctions(knots, span, degree - 1, t, lower);  // N_{span-p+1 .. span, p-1}
+        for (int j = 0; j <= degree; ++j) {
+            const int i = span - degree + j;
+            double d = 0.0;
+            if (j >= 1) {
+                const double den = knots[i + degree] - knots[i];
+                if (den > 1e-300) d += lower[j - 1] / den;
+            }
+            if (j <= degree - 1) {
+                const double den = knots[i + degree + 1] - knots[i + 1];
+                if (den > 1e-300) d -= lower[j] / den;
+            }
+            dN[j] = degree * d;
+        }
+    }
+
     NurbsSurface m_s;
     std::vector<double> m_hw;  // puntos de control homogeneos (x*w, y*w, z*w, w)
     bool m_fast = true;
@@ -519,6 +580,12 @@ double ParamSurface::wrapV(double v) const {
 }
 
 void ParamSurface::derivatives(double u, double v, Vec3* su, Vec3* sv) const {
+    Vec3 p;
+    evalDerivs(u, v, &p, su, sv);
+}
+
+void ParamSurface::evalDerivs(double u, double v, Vec3* p, Vec3* su, Vec3* sv) const {
+    *p = point(u, v);
     double ua = u - hU, ub = u + hU;
     if (uPeriod <= 0 && uBounded) {
         if (ub > uHi) { ub = u; ua = u - 2 * hU; }
@@ -593,8 +660,8 @@ Vec2 ParamSurface::refine(const Vec3& p, Vec2 uv, double* dist) const {
     Vec3 r = point(uv.x, uv.y) - p;
     double d2 = dot(r, r);
     for (int it = 0; it < 40 && d2 > 0; ++it) {
-        Vec3 su, sv;
-        derivatives(uv.x, uv.y, &su, &sv);
+        Vec3 su, sv, here;
+        evalDerivs(uv.x, uv.y, &here, &su, &sv);
         const double a = dot(su, su), b = dot(su, sv), c = dot(sv, sv);
         const double g1 = dot(su, r), g2 = dot(sv, r);
         const double det = a * c - b * b;
@@ -634,16 +701,16 @@ Vec2 ParamSurface::refine(const Vec3& p, Vec2 uv, double* dist) const {
     return uv;
 }
 
-void ParamSurface::buildSeeds(int nu, int nv) {
-    m_seedU = nu;
-    m_seedV = nv;
-    m_seeds.clear();
-    m_seeds.reserve(static_cast<std::size_t>(nu + 1) * (nv + 1));
-    for (int i = 0; i <= nu; ++i) {
-        for (int j = 0; j <= nv; ++j) {
-            m_seeds.push_back(point(uLo + spanU() * i / nu, vLo + spanV() * j / nv));
+const std::vector<Vec3>& ParamSurface::seeds() const {
+    if (m_seeds.empty() && m_seedU > 0 && m_seedV > 0) {
+        m_seeds.reserve(static_cast<std::size_t>(m_seedU + 1) * (m_seedV + 1));
+        for (int i = 0; i <= m_seedU; ++i) {
+            for (int j = 0; j <= m_seedV; ++j) {
+                m_seeds.push_back(point(uLo + spanU() * i / m_seedU, vLo + spanV() * j / m_seedV));
+            }
         }
     }
+    return m_seeds;
 }
 
 Vec2 ParamSurface::invert(const Vec3& p, const Vec2* hint, double accept) const {
@@ -653,15 +720,16 @@ Vec2 ParamSurface::invert(const Vec3& p, const Vec2* hint, double accept) const 
         best = refine(p, *hint, &bestDist);
         if (bestDist <= accept) return best;
     }
-    if (m_seeds.empty()) {
+    const std::vector<Vec3>& samples = seeds();
+    if (samples.empty()) {
         if (!hint) best = refine(p, best, &bestDist);
         return best;
     }
     // Las tres muestras mas cercanas.
     int idx[3] = {-1, -1, -1};
     double dd[3] = {1e300, 1e300, 1e300};
-    for (std::size_t s = 0; s < m_seeds.size(); ++s) {
-        const Vec3 e = m_seeds[s] - p;
+    for (std::size_t s = 0; s < samples.size(); ++s) {
+        const Vec3 e = samples[s] - p;
         const double d2 = dot(e, e);
         if (d2 >= dd[2]) continue;
         int k = 2;

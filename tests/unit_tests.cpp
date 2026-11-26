@@ -18,6 +18,7 @@
 #include "../src/export/pdf_writer.h"
 #include "../src/engine/measure.h"
 #include "../src/engine/nurbs.h"
+#include "../src/engine/freeform.h"
 #include "../src/engine/surfaces.h"
 #include "../src/engine/tessellate.h"
 #include "../src/formats/formats.h"
@@ -768,10 +769,19 @@ TEST(step_repeated_part_copies_keep_features) {
     stp::Mesh mesh;
     CHECK(loadStepText(text, &mesh));
     CHECK(mesh.solids == 2);
-    CHECK(mesh.triangleCount() == 2 * single.triangleCount());
-    CHECK(mesh.edgeLines.size() == 2 * single.edgeLines.size());
+    // En el ensamble la tolerancia es otra que en la pieza sola, pero las dos
+    // copias son la misma malla.
     CHECK(mesh.features.faces.size() == 2 * single.features.faces.size());
     CHECK(mesh.features.circles.size() == 2 * single.features.circles.size());
+    CHECK(mesh.edgeLines.size() % 4 == 0);
+    const std::size_t half = mesh.features.faces.size() / 2;
+    bool sameCopies = mesh.triangleCount() % 2 == 0;
+    for (std::size_t i = 0; i < half && i + half < mesh.features.faces.size(); ++i) {
+        if (mesh.features.faces[i].triangleCount != mesh.features.faces[i + half].triangleCount) {
+            sameCopies = false;
+        }
+    }
+    CHECK(sameCopies);
 
     std::uint32_t next = 0;
     bool ordered = true;
@@ -931,6 +941,44 @@ TEST(triangulate_plate_with_many_holes_cuts_every_hole) {
         if (loop >= loops.size() || stp::length(loops[loop][index] - verts[i]) > 1e-12) mapped = false;
     }
     CHECK(mapped);
+}
+
+// Las derivadas exactas de una NURBS racional coinciden con diferencias
+// centrales finas, tambien sobre nudos y en los bordes.
+TEST(nurbs_surface_derivatives_match_finite_differences) {
+    stp::NurbsSurface s;
+    s.degreeU = 3;
+    s.degreeV = 2;
+    s.countU = 5;
+    s.countV = 4;
+    s.knotsU = {0, 0, 0, 0, 0.4, 1, 1, 1, 1};
+    s.knotsV = {0, 0, 0, 0.5, 1, 1, 1};
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<double> coord(-10, 10), weight(0.5, 2.0);
+    for (int i = 0; i < s.countU * s.countV; ++i) {
+        s.controls.emplace_back(coord(rng), coord(rng), coord(rng));
+        s.weights.push_back(weight(rng));
+    }
+    const std::shared_ptr<stp::ParamSurface> patch = stp::makeNurbsSurface(s);
+    CHECK(patch != nullptr);
+    if (!patch) return;
+    double worst = 0.0;
+    for (double u : {0.0, 0.13, 0.4, 0.71, 1.0}) {
+        for (double v : {0.0, 0.25, 0.5, 0.9, 1.0}) {
+            stp::Vec3 p, su, sv;
+            patch->evalDerivs(u, v, &p, &su, &sv);
+            CHECK_NEAR(stp::distance(p, s.eval(u, v)), 0.0, 1e-9);
+            const double h = 1e-6;
+            // Diferencias de un solo lado dentro del dominio y del tramo.
+            const double du = u + h <= 1.0 && u != 0.4 ? h : -h;
+            const double dv = v + h <= 1.0 && v != 0.5 ? h : -h;
+            const stp::Vec3 nu = (s.eval(u + du, v) - p) * (1.0 / du);
+            const stp::Vec3 nv = (s.eval(u, v + dv) - p) * (1.0 / dv);
+            worst = std::max(worst, stp::distance(nu, su) / std::max(1.0, stp::length(su)));
+            worst = std::max(worst, stp::distance(nv, sv) / std::max(1.0, stp::length(sv)));
+        }
+    }
+    CHECK_NEAR(worst, 0.0, 1e-3);
 }
 
 // --- superficies libres -------------------------------------------------------

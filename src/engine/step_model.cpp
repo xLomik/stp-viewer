@@ -129,6 +129,7 @@ private:
     Budget m_budget;
     bool m_truncated = false;
     std::shared_ptr<SharedCaches> m_shared;
+    BBox m_localBox;
 
     // Se consulta una vez por cara y por instancia: basta para cortar a tiempo
     // sin encarecer los bucles internos.
@@ -150,6 +151,7 @@ private:
     }
 
     void estimateSize();
+    void fitToAssembly(const std::vector<Mat4>& placements);
     void collectInstances();
     void emitGroup(const std::vector<int>& group, const Mat4& xf);
     void emitPlaced(const std::vector<int>& group, const Mat4& xf);
@@ -268,6 +270,27 @@ void Builder::estimateSize() {
     if (!(m_modelSize > 1e-9)) m_modelSize = 1.0;
     m_tol = m_modelSize * m_quality;
     m_weldTol = m_modelSize * 1e-7;
+    m_localBox = box;
+}
+
+// En un ensamble la tolerancia de la pieza sola daria millones de triangulos
+// (400 copias de una pieza de 95 mm en una placa de 2 m: 1,5 millones) y el
+// dibujo por software se arrastra. Se usa la media geometrica entre el tamano
+// de las piezas y el del ensamble colocado: mas gruesa cuanto mas grande el
+// conjunto, sin llegar a la del conjunto entero. El limite de giro de la
+// normal en cada celda mantiene redondas las piezas chicas.
+void Builder::fitToAssembly(const std::vector<Mat4>& placements) {
+    if (placements.size() < 2 || !m_localBox.valid()) return;
+    BBox placed;
+    const Vec3& lo = m_localBox.lo;
+    const Vec3& hi = m_localBox.hi;
+    for (const Mat4& xf : placements) {
+        for (int c = 0; c < 8; ++c) {
+            placed.add(xf.point(Vec3(c & 1 ? hi.x : lo.x, c & 2 ? hi.y : lo.y, c & 4 ? hi.z : lo.z)));
+        }
+    }
+    if (!placed.valid() || placed.diagonal() <= m_modelSize) return;
+    m_tol = std::sqrt(m_modelSize * placed.diagonal()) * m_quality;
 }
 
 // --- assembly structure -----------------------------------------------------
@@ -431,6 +454,12 @@ void Builder::collectInstances() {
                 pending.push_back({link->child, cur.xf * link->xf, cur.depth + 1});
             }
         }
+    }
+    {
+        std::vector<Mat4> matrices;
+        matrices.reserve(placements.size());
+        for (const auto& placement : placements) matrices.push_back(placement.second);
+        fitToAssembly(matrices);
     }
     for (const auto& placement : placements) {
         if (outOfTime()) break;
