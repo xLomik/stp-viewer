@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 
 #include "parallel.h"
 
@@ -259,9 +260,15 @@ namespace {
 // Lee las sentencias de data[0, len): entidades a *out, y el esquema y el
 // nombre si los encuentra (solo el primer bloque tiene la cabecera).
 void parseRange(const char* data, std::size_t len, std::vector<Entity>* out, std::string* schema,
-                std::string* name) {
+                std::string* name, const std::function<void(std::size_t)>& advanced) {
     Cursor cur(data, len);
+    std::size_t reported = 0;
     while (!cur.eof()) {
+        // Avisa cada 256 KB leidos, para que el avance no salte de golpe.
+        if (cur.pos() - reported >= (256u << 10)) {
+            advanced(cur.pos() - reported);
+            reported = cur.pos();
+        }
         cur.skipSpace();
         if (cur.eof()) break;
 
@@ -380,11 +387,13 @@ bool StepFile::parse(const char* data, std::size_t len, std::string* error) {
     // Leer es cerca de un tercio de la carga: va de 0 a 300 milesimas.
     LoadProgress* progress = currentLoadProgress();
     std::atomic<std::size_t> bytesDone(0);
+    const std::function<void(std::size_t)> advanced = [&](std::size_t bytes) {
+        const std::size_t done = bytesDone.fetch_add(bytes) + bytes;
+        if (progress) progress->report(static_cast<int>(250.0 * done / len));
+    };
     parallelQueue(blocks, threads, [&](std::size_t b, int) {
         parsed[b].reserve((cuts[b + 1] - cuts[b]) / 64);
-        parseRange(data + cuts[b], cuts[b + 1] - cuts[b], &parsed[b], &schemas[b], &names[b]);
-        const std::size_t done = bytesDone.fetch_add(cuts[b + 1] - cuts[b]) + (cuts[b + 1] - cuts[b]);
-        if (progress) progress->report(static_cast<int>(250.0 * done / len));
+        parseRange(data + cuts[b], cuts[b + 1] - cuts[b], &parsed[b], &schemas[b], &names[b], advanced);
     });
 
     std::size_t total = 0;
