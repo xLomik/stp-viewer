@@ -1546,14 +1546,15 @@ std::shared_ptr<const ParamSurface> Builder::paramSurfaceOf(const Entity* surf, 
 }
 
 // Paso de la rejilla en (u,v): flecha de cuerda por debajo de la tolerancia y
-// a lo sumo ~23 grados de giro de la normal por celda, para que las piezas
-// chicas de un ensamble grande no salgan facetadas.
+// un tope al giro de la normal por celda, para que las piezas chicas de un
+// ensamble grande no salgan facetadas. El tope crece con la calidad pedida:
+// unos 23 grados en el visor (0.0008), hasta 46 en las miniaturas.
 void Builder::paramSteps(const ParamSurface& S, double u0, double u1, double v0, double v1,
                          double* uStep, double* vStep) const {
     const double spanU = std::max(u1 - u0, 0.0), spanV = std::max(v1 - v0, 0.0);
     double Lu = std::max(spanU, 1e-300), Lv = std::max(spanV, 1e-300);
     const int N = 7;
-    const double maxAngle = 0.4;
+    const double maxAngle = std::max(0.4, std::min(0.8, 0.4 * std::sqrt(m_quality / 0.0008)));
     const double hu = spanU / (2.0 * N), hv = spanV / (2.0 * N);
     auto limit = [&](const Vec3& a, const Vec3& s0, const Vec3& b, double h, double* L) {
         const Vec3 d1 = (b - a) * (0.5 / h);
