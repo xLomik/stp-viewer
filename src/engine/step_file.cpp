@@ -5,6 +5,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "parallel.h"
+
 namespace stp {
 namespace {
 
@@ -252,6 +254,108 @@ bool Entity::is(const char* name) const {
     return false;
 }
 
+namespace {
+
+// Lee las sentencias de data[0, len): entidades a *out, y el esquema y el
+// nombre si los encuentra (solo el primer bloque tiene la cabecera).
+void parseRange(const char* data, std::size_t len, std::vector<Entity>* out, std::string* schema,
+                std::string* name) {
+    Cursor cur(data, len);
+    while (!cur.eof()) {
+        cur.skipSpace();
+        if (cur.eof()) break;
+
+        if (cur.peek() == '#') {
+            cur.next();
+            int entityId = 0;
+            bool digits = false;
+            while (!cur.eof() && std::isdigit(static_cast<unsigned char>(cur.peek()))) {
+                const int digit = cur.next() - '0';
+                // Un numero absurdo no puede desbordar el entero.
+                entityId = entityId > 200000000 ? entityId : entityId * 10 + digit;
+                digits = true;
+            }
+            cur.skipSpace();
+            if (!digits || cur.peek() != '=') { cur.skipStatement(); continue; }
+            cur.next();
+            cur.skipSpace();
+
+            Entity ent;
+            ent.id = entityId;
+            if (cur.peek() == '(') {  // complex instance
+                cur.next();
+                for (;;) {
+                    cur.skipSpace();
+                    if (cur.eof()) break;
+                    if (cur.peek() == ')') { cur.next(); break; }
+                    std::string type = cur.readKeyword();
+                    if (type.empty()) { cur.next(); continue; }
+                    std::vector<Value> params;
+                    if (!readParams(cur, &params)) break;
+                    ent.parts.emplace_back(std::move(type), std::move(params));
+                }
+            } else {
+                std::string type = cur.readKeyword();
+                std::vector<Value> params;
+                readParams(cur, &params);
+                ent.parts.emplace_back(std::move(type), std::move(params));
+            }
+            if (!ent.parts.empty()) {
+                ent.type = ent.parts.front().first;
+                out->push_back(std::move(ent));
+            }
+            cur.skipStatement();
+            continue;
+        }
+
+        const std::string kw = cur.readKeyword();
+        if (kw.empty()) { cur.next(); continue; }
+        if (kw == "FILE_SCHEMA" || kw == "FILE_NAME") {
+            std::vector<Value> params;
+            if (readParams(cur, &params)) {
+                if (kw == "FILE_SCHEMA" && !params.empty()) {
+                    const Value& v = params[0];
+                    if (v.isList() && !v.items.empty()) *schema = v.items[0].text;
+                    else *schema = v.text;
+                } else if (kw == "FILE_NAME" && !params.empty()) {
+                    *name = params[0].text;
+                }
+            }
+        }
+        cur.skipStatement();
+    }
+}
+
+// Puntos de corte para leer en paralelo: justo despues de un ';' de primer
+// nivel (fuera de textos y comentarios), cerca de len * k / parts.
+std::vector<std::size_t> statementSplits(const char* p, std::size_t len, int parts) {
+    std::vector<std::size_t> cuts{0};
+    std::size_t target = len / parts;
+    bool inString = false;
+    for (std::size_t i = 0; i < len && static_cast<int>(cuts.size()) < parts; ++i) {
+        const char c = p[i];
+        if (inString) {
+            if (c == '\'') {
+                if (i + 1 < len && p[i + 1] == '\'') ++i;
+                else inString = false;
+            }
+        } else if (c == '\'') {
+            inString = true;
+        } else if (c == '/' && i + 1 < len && p[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < len && !(p[i] == '*' && p[i + 1] == '/')) ++i;
+            ++i;
+        } else if (c == ';' && i >= target) {
+            cuts.push_back(i + 1);
+            target = len * cuts.size() / parts;
+        }
+    }
+    cuts.push_back(len);
+    return cuts;
+}
+
+}  // namespace
+
 bool StepFile::parse(const char* data, std::size_t len, std::string* error) {
     m_entities.clear();
     m_schema.clear();
@@ -266,76 +370,29 @@ bool StepFile::parse(const char* data, std::size_t len, std::string* error) {
         len -= 3;
     }
 
-    Cursor cur(data, len);
-    bool inData = false;
+    // Archivos grandes: un bloque por nucleo. Cada bloque empieza en una
+    // sentencia, asi que se lee igual que el archivo entero.
+    const int threads = len > (1u << 20) ? std::min(loadThreads(), static_cast<int>(len >> 18)) : 1;
+    const std::vector<std::size_t> cuts = statementSplits(data, len, std::max(1, threads));
+    const std::size_t blocks = cuts.size() - 1;
+    std::vector<std::vector<Entity>> parsed(blocks);
+    std::vector<std::string> schemas(blocks), names(blocks);
+    parallelQueue(blocks, threads, [&](std::size_t b, int) {
+        parsed[b].reserve((cuts[b + 1] - cuts[b]) / 64);
+        parseRange(data + cuts[b], cuts[b + 1] - cuts[b], &parsed[b], &schemas[b], &names[b]);
+    });
 
-    while (!cur.eof()) {
-        cur.skipSpace();
-        if (cur.eof()) break;
-
-        if (cur.peek() == '#') {
-            cur.next();
-            std::string digits;
-            while (!cur.eof() && std::isdigit(static_cast<unsigned char>(cur.peek()))) {
-                digits.push_back(cur.next());
-            }
-            const int entityId = std::atoi(digits.c_str());
-            cur.skipSpace();
-            if (cur.peek() != '=') { cur.skipStatement(); continue; }
-            cur.next();
-            cur.skipSpace();
-
-            Entity ent;
-            ent.id = entityId;
-            if (cur.peek() == '(') {  // complex instance
-                cur.next();
-                for (;;) {
-                    cur.skipSpace();
-                    if (cur.eof()) break;
-                    if (cur.peek() == ')') { cur.next(); break; }
-                    const std::string type = cur.readKeyword();
-                    if (type.empty()) { cur.next(); continue; }
-                    std::vector<Value> params;
-                    if (!readParams(cur, &params)) break;
-                    ent.parts.emplace_back(type, std::move(params));
-                }
-            } else {
-                const std::string type = cur.readKeyword();
-                std::vector<Value> params;
-                readParams(cur, &params);
-                ent.parts.emplace_back(type, std::move(params));
-            }
-            if (!ent.parts.empty()) {
-                ent.type = ent.parts.front().first;
-                m_entities.emplace(ent.id, std::move(ent));
-            }
-            cur.skipStatement();
-            continue;
+    std::size_t total = 0;
+    for (const auto& block : parsed) total += block.size();
+    m_entities.reserve(total);
+    for (std::size_t b = 0; b < blocks; ++b) {
+        if (m_schema.empty()) m_schema = schemas[b];
+        if (m_name.empty()) m_name = names[b];
+        for (Entity& ent : parsed[b]) {
+            const int id = ent.id;
+            m_entities.emplace(id, std::move(ent));
         }
-
-        const std::string kw = cur.readKeyword();
-        if (kw.empty()) { cur.next(); continue; }
-        if (kw == "DATA") {
-            inData = true;
-            cur.skipStatement();
-        } else if (kw == "ENDSEC" || kw == "HEADER" || kw == "ISO-10303-21") {
-            cur.skipStatement();
-        } else if (kw == "FILE_SCHEMA" || kw == "FILE_NAME") {
-            std::vector<Value> params;
-            if (readParams(cur, &params)) {
-                if (kw == "FILE_SCHEMA" && !params.empty()) {
-                    const Value& v = params[0];
-                    if (v.isList() && !v.items.empty()) m_schema = v.items[0].text;
-                    else m_schema = v.text;
-                } else if (kw == "FILE_NAME" && !params.empty()) {
-                    m_name = params[0].text;
-                }
-            }
-            cur.skipStatement();
-        } else {
-            cur.skipStatement();
-        }
-        (void)inData;
+        std::vector<Entity>().swap(parsed[b]);
     }
 
     if (m_entities.empty()) {
