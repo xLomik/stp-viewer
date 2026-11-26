@@ -307,10 +307,17 @@ src/tools      steprender (CLI), thumbbench (mide la miniatura), thumbtest y pre
   `REPRESENTATION_RELATIONSHIP` y `MAPPED_ITEM`, de modo que cada pieza queda en
   su sitio.
 - **Mallado**: las caras se proyectan al espacio de parametros de su superficie.
-  Las planas se triangulan con *ear clipping* (con puentes para los agujeros);
-  las curvas —cilindros, conos, esferas, toros— se mallan sobre una rejilla
-  recortada, con el paso calculado a partir de la flecha maxima admitida. Asi un
-  agujero de 10 mm y una pieza de 2 m reciben la densidad que les toca.
+  Las planas se triangulan con earcut (agujeros incluidos); las curvas
+  —cilindros, conos, esferas, toros, B-spline/NURBS, revolucion, extrusion y
+  offset (`freeform.cpp`)— se mallan sobre una rejilla recortada, con el paso
+  calculado a partir de la flecha maxima admitida y del giro de la normal. Asi
+  un agujero de 10 mm y una pieza de 2 m reciben la densidad que les toca. Una
+  pieza repetida en un ensamble se malla una vez y se copia.
+- **Carga en paralelo** (`parallel.cpp`): al abrir un archivo se usan todos los
+  nucleos. El lector parte el archivo en bloques que empiezan en una sentencia;
+  las piezas distintas de un ensamble se mallan en hilos distintos y, en una
+  pieza grande, sus caras. El resultado es identico al de un solo hilo (hay
+  pruebas que lo comparan). Mientras carga, la vista muestra el porcentaje.
 - **Vista 3D** (`scene_view.cpp`): una ventana hija Win32 con orbita, zoom,
   desplazamiento y carga en segundo plano. El visor la mete en su ventana
   principal y el manejador de vista previa la crea dentro de la ventana que le
@@ -331,10 +338,9 @@ src/tools      steprender (CLI), thumbbench (mide la miniatura), thumbtest y pre
 
 ## Limitaciones conocidas
 
-- Las superficies **B-spline** y las de revolucion/extrusion se aproximan por el
-  plano de su contorno. La silueta queda bien; el abombamiento interior de una
-  cara libre, no. Las superficies analiticas (plano, cilindro, cono, esfera,
-  toro), que son la mayoria en piezas mecanicas, si se mallan exactas.
+- Superficies que no se leen (por ejemplo `SURFACE_OF_REVOLUTION` de una
+  curva compuesta, o tipos fuera de AP203/AP214) se mallan con el plano de su
+  contorno y se cuentan como *aproximadas* en `steprender`.
 - No se leen colores ni materiales del archivo: todo se dibuja en gris acero.
 - De los formatos cerrados solo se muestra su imagen incrustada; si el archivo
   se guardo sin vista previa, no hay nada que ensenar.
@@ -352,9 +358,8 @@ src/tools      steprender (CLI), thumbbench (mide la miniatura), thumbtest y pre
 - Archivos comprimidos `.stpz` se registran pero aun no se descomprimen.
 - Hay topes de trabajo para que ninguna pieza pueda bloquear al Explorador: la
   miniatura se rinde a los 6 s y el panel a los 20 s, dibujando lo que se haya
-  mallado; los archivos de mas de 64 MB no generan miniatura; y una cara con
-  miles de agujeros deja de perforar cuando el contorno unido pasa de 12000
-  puntos. En piezas normales ninguno de esos topes se roza.
+  mallado; y los archivos de mas de 64 MB no generan miniatura. En piezas
+  normales ninguno de esos topes se roza.
 
 ## Rendimiento
 
@@ -377,11 +382,17 @@ se arrastra apunta a 22 ms por cuadro, bajando el suavizado y, si hace falta, la
 resolucion interna (se estira al mostrarla); al soltar el raton redibuja nitido.
 En un equipo lento eso se traduce en giro fluido en vez de saltos.
 
-**Mallado.** Esta acotado por diseno, porque el Explorador llama a estas
-extensiones de forma sincrona y un archivo lento se nota como una carpeta que
-no termina de abrir. Medido con una placa de 1600 agujeros (8,3 MB): 2 min 42 s
-antes de acotar el puenteo de agujeros, 3,7 s ahora. Una placa de 400 agujeros
-tarda 0,9 s y un soporte normal 0,3 s.
+**Carga.** Medido en Linux con 4 nucleos (leer + mallar + indice de seleccion):
+
+| Archivo | 1 hilo | 4 hilos |
+|---|---|---|
+| 300 piezas NURBS distintas (32 MB) | 1,6 s | 0,7 s |
+| Placa con 2500 agujeros (8,7 MB) | 1,8 s | 0,9 s |
+| Placa con 900 agujeros (3 MB) | 0,26 s | 0,12 s |
+| Ensamble de Creo con 46 solidos (3 MB) | 86 ms | 48 ms |
+
+Una placa con 900 agujeros tardaba 3,5 s con el puenteo propio y dejaba
+agujeros sin perforar; con earcut tarda lo de la tabla y los perfora todos.
 
 ## Pruebas
 
