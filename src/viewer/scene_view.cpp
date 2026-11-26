@@ -20,6 +20,7 @@ namespace {
 constexpr UINT WM_SCENE_READY = WM_APP + 11;
 constexpr UINT_PTR kQualityTimer = 1;
 constexpr UINT_PTR kCubeTimer = 3;
+constexpr UINT_PTR kProgressTimer = 4;
 const wchar_t* kClassName = L"StpSceneView";
 
 std::wstring utf8ToWide(const std::string& text) {
@@ -460,6 +461,8 @@ void SceneView::loadMemory(std::string bytes, const std::wstring& title) {
     m_frameValid = false;
     m_title = title;
     m_message = L"Cargando...";
+    m_loadProgress = std::make_shared<LoadProgress>();
+    SetTimer(m_hwnd, kProgressTimer, 100, nullptr);
     invalidate();
     UpdateWindow(m_hwnd);
 
@@ -478,8 +481,12 @@ void SceneView::loadMemory(std::string bytes, const std::wstring& title) {
     HWND hwnd = m_hwnd;
     const int budgetMs = m_budgetMs;
     const bool buildPick = m_toolsEnabled;
-    std::thread([channel, hwnd, generation, title, budgetMs, extension, buildPick,
+    auto progress = m_loadProgress;
+    std::thread([channel, hwnd, generation, title, budgetMs, extension, buildPick, progress,
                  data = std::move(bytes)]() {
+        // La carga usa todos los nucleos (setLoadThreads por defecto) y avisa
+        // su avance; al terminar no queda ningun hilo trabajando.
+        LoadProgressScope scope(progress.get());
         auto result = std::make_unique<SceneLoadResult>();
         result->generation = generation;
         result->title = title;
@@ -506,9 +513,30 @@ void SceneView::loadMemory(std::string bytes, const std::wstring& title) {
     }).detach();
 }
 
+void SceneView::showLoadProgress() {
+    if (!m_loading || !m_loadProgress) {
+        if (m_hwnd) KillTimer(m_hwnd, kProgressTimer);
+        return;
+    }
+    const int permille = m_loadProgress->permille.load();
+    wchar_t text[64];
+    if (permille >= 990) {
+        swprintf(text, 64, L"Preparando la vista...");
+    } else {
+        swprintf(text, 64, L"Cargando... %d %%", permille / 10);
+    }
+    if (m_message != text) {
+        m_message = text;
+        invalidate();
+    }
+}
+
 void SceneView::applyModel(SceneLoadResult* result) {
+    // El resultado de una carga anterior no corta la que sigue en curso.
+    if (result && result->generation != m_generation.load()) return;
+    if (m_hwnd) KillTimer(m_hwnd, kProgressTimer);
     m_loading = false;
-    if (!result || result->generation != m_generation.load()) return;
+    if (!result) return;
 
     if (m_image) {
         DeleteObject(m_image);
@@ -1149,6 +1177,10 @@ LRESULT SceneView::handle(UINT msg, WPARAM wparam, LPARAM lparam) {
                     requestQualityPass();
                 }
                 invalidate();
+                return 0;
+            }
+            if (wparam == kProgressTimer) {
+                showLoadProgress();
                 return 0;
             }
             if (wparam == kQualityTimer) {

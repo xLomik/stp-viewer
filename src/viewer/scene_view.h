@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 
+#include "../engine/parallel.h"
 #include "../formats/formats.h"
 #include "../render/renderer.h"
 #include "markup_tools.h"
@@ -177,6 +178,10 @@ private:
     std::shared_ptr<SceneLoadChannel> m_channel;
     std::atomic<unsigned> m_generation{0};
     std::atomic<bool> m_loading{false};
+    // Avance de la carga en curso: lo escribe el hilo que carga, la ventana lo
+    // muestra cada 100 ms en vez de quedar quieta con "Cargando...".
+    std::shared_ptr<LoadProgress> m_loadProgress;
+    void showLoadProgress();
 
     void loadMarks();
     std::wstring m_path;  // vacio en el panel: ahi no hay ruta
