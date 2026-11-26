@@ -149,7 +149,7 @@ public:
             for (int k = 0; k <= 6; ++k) {
                 const double v = vLo + (vHi - vLo) * k / 6.0;
                 const Vec3 a = evalRaw(uLo, v), b = evalRaw(uHi, v);
-                if (distance(a, b) > size * 1e-7) return false;
+                if (distance(a, b) > size * 1e-6) return false;
                 if (distance(a, evalRaw((uLo + uHi) * 0.5, v)) > size * 1e-6) spread = true;
             }
             return spread;
@@ -159,7 +159,7 @@ public:
             for (int k = 0; k <= 6; ++k) {
                 const double u = uLo + (uHi - uLo) * k / 6.0;
                 const Vec3 a = evalRaw(u, vLo), b = evalRaw(u, vHi);
-                if (distance(a, b) > size * 1e-7) return false;
+                if (distance(a, b) > size * 1e-6) return false;
                 if (distance(a, evalRaw(u, (vLo + vHi) * 0.5)) > size * 1e-6) spread = true;
             }
             return spread;
@@ -369,7 +369,7 @@ public:
             const double dd = dot(rd, rd);
             if (dd > 1e-300) {
                 const double t = -dot(r0, rd) / dd;
-                if (length(r0 + rd * t) <= 1e-9 * std::max(1.0, length(q0))) out.push_back(t);
+                if (length(r0 + rd * t) <= 1e-6 * std::max(1.0, length(q0))) out.push_back(t);
             }
         }
         return out;
