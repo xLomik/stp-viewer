@@ -19,6 +19,7 @@
 #include "../src/engine/measure.h"
 #include "../src/engine/nurbs.h"
 #include "../src/engine/surfaces.h"
+#include "../src/engine/tessellate.h"
 #include "../src/formats/formats.h"
 #include "../src/render/renderer.h"
 #include "../src/ui/recent_files.h"
@@ -884,6 +885,52 @@ TEST(step_complex_rational_bspline_curve_is_a_true_arc) {
         worst = std::max(worst, std::fabs(stp::length(p) - 10.0));
     }
     CHECK_NEAR(worst, 0.0, 1e-6);
+}
+
+// Placa perforada: 1600 agujeros de 16 lados. Todos tienen que quedar
+// cortados (antes, pasado un presupuesto de puntos, los ultimos quedaban
+// tapados) y el area tiene que ser la de la placa menos la de los agujeros.
+TEST(triangulate_plate_with_many_holes_cuts_every_hole) {
+    std::vector<std::vector<stp::Vec2>> loops;
+    loops.push_back({stp::Vec2(0, 0), stp::Vec2(400, 0), stp::Vec2(400, 400), stp::Vec2(0, 400)});
+    double holes = 0.0;
+    for (int i = 0; i < 40; ++i) {
+        for (int j = 0; j < 40; ++j) {
+            std::vector<stp::Vec2> hole;
+            for (int k = 0; k < 16; ++k) {
+                const double a = -2 * kPiTest * k / 16;  // horario, como un agujero
+                hole.emplace_back(10 * i + 5 + 3 * std::cos(a), 10 * j + 5 + 3 * std::sin(a));
+            }
+            holes += std::fabs(stp::signedArea(hole));
+            loops.push_back(std::move(hole));
+        }
+    }
+    std::vector<stp::Vec2> verts;
+    std::vector<std::array<int, 3>> tris;
+    std::vector<int> source;
+    CHECK(stp::triangulatePolygon(loops, &verts, &tris, &source));
+    double area = 0.0;
+    bool ccw = true;
+    for (const auto& t : tris) {
+        const double a = stp::cross2(verts[t[1]] - verts[t[0]], verts[t[2]] - verts[t[0]]) * 0.5;
+        if (a < 0) ccw = false;
+        area += a;
+    }
+    CHECK(ccw);
+    CHECK_NEAR(area, 400.0 * 400.0 - holes, 1e-6 * 400.0 * 400.0);
+    CHECK(source.size() == verts.size());
+    bool mapped = true;
+    for (std::size_t i = 0; i < verts.size(); ++i) {
+        // source apunta a la concatenacion de los contornos de entrada.
+        int index = source[i];
+        std::size_t loop = 0;
+        while (loop < loops.size() && index >= static_cast<int>(loops[loop].size())) {
+            index -= static_cast<int>(loops[loop].size());
+            ++loop;
+        }
+        if (loop >= loops.size() || stp::length(loops[loop][index] - verts[i]) > 1e-12) mapped = false;
+    }
+    CHECK(mapped);
 }
 
 // --- superficies libres -------------------------------------------------------

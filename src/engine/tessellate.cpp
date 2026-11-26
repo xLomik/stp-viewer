@@ -6,6 +6,21 @@
 #include <map>
 #include <numeric>
 
+#include "../third_party/earcut.hpp"
+
+namespace mapbox {
+namespace util {
+template <>
+struct nth<0, stp::Vec2> {
+    static double get(const stp::Vec2& p) { return p.x; }
+};
+template <>
+struct nth<1, stp::Vec2> {
+    static double get(const stp::Vec2& p) { return p.y; }
+};
+}  // namespace util
+}  // namespace mapbox
+
 namespace stp {
 namespace {
 
@@ -372,10 +387,12 @@ bool mergeLoops(const std::vector<std::vector<Vec2>>& loopsIn, std::vector<Vec2>
     return polygon->size() >= 3;
 }
 
-bool triangulatePolygon(const std::vector<std::vector<Vec2>>& loopsIn,
-                        std::vector<Vec2>* vertices,
-                        std::vector<std::array<int, 3>>* triangles,
-                        std::vector<int>* sourceIndex) {
+namespace {
+
+// Puentes a los agujeros + recorte de orejas propio. Cuadratico: queda como
+// respaldo si earcut no saca ningun triangulo.
+bool triangulateByMerge(const std::vector<std::vector<Vec2>>& loopsIn, std::vector<Vec2>* vertices,
+                        std::vector<std::array<int, 3>>* triangles, std::vector<int>* sourceIndex) {
     triangles->clear();
     if (!mergeLoops(loopsIn, vertices, sourceIndex)) return false;
 
@@ -383,6 +400,49 @@ bool triangulatePolygon(const std::vector<std::vector<Vec2>>& loopsIn,
     std::iota(poly.begin(), poly.end(), 0);
     earClip(*vertices, poly, polygonEps(*vertices), triangles);
     return !triangles->empty();
+}
+
+}  // namespace
+
+// Caras con agujeros: earcut (Mapbox) los une con puentes por rayos y recorta
+// orejas con un indice de curva Z, casi lineal. El puenteo propio era cubico
+// y, para no colgar al Explorador, dejaba sin perforar los agujeros que no
+// cabian en su presupuesto (una placa perforada salia en parte tapada).
+bool triangulatePolygon(const std::vector<std::vector<Vec2>>& loopsIn,
+                        std::vector<Vec2>* vertices,
+                        std::vector<std::array<int, 3>>* triangles,
+                        std::vector<int>* sourceIndex) {
+    triangles->clear();
+    vertices->clear();
+    if (sourceIndex) sourceIndex->clear();
+    if (loopsIn.empty() || loopsIn[0].size() < 3) return false;
+
+    std::vector<std::vector<Vec2>> rings;
+    rings.reserve(loopsIn.size());
+    int running = 0;
+    for (const auto& loop : loopsIn) {
+        if (loop.size() >= 3) {
+            rings.push_back(loop);
+            for (std::size_t j = 0; j < loop.size(); ++j) {
+                vertices->push_back(loop[j]);
+                if (sourceIndex) sourceIndex->push_back(running + static_cast<int>(j));
+            }
+        }
+        running += static_cast<int>(loop.size());
+    }
+
+    const std::vector<std::uint32_t> indices = mapbox::earcut<std::uint32_t>(rings);
+    triangles->reserve(indices.size() / 3);
+    for (std::size_t k = 0; k + 2 < indices.size(); k += 3) {
+        std::array<int, 3> t = {static_cast<int>(indices[k]), static_cast<int>(indices[k + 1]),
+                                static_cast<int>(indices[k + 2])};
+        // Mismo contrato que antes: triangulos en sentido antihorario.
+        const Vec2& a = (*vertices)[t[0]];
+        if (cross2((*vertices)[t[1]] - a, (*vertices)[t[2]] - a) < 0) std::swap(t[1], t[2]);
+        triangles->push_back(t);
+    }
+    if (!triangles->empty()) return true;
+    return triangulateByMerge(loopsIn, vertices, triangles, sourceIndex);
 }
 
 bool triangulateGrid(const std::vector<Vec2>& polygon, double uStep, double vStep,
