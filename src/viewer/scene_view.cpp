@@ -9,6 +9,7 @@
 #include <mutex>
 #include <thread>
 
+#include "../render/gpu_renderer.h"
 #include "image_view.h"
 #include "text_overlay.h"
 #include "ui/commands.h"
@@ -149,6 +150,8 @@ bool readFileBytes(const std::wstring& path, std::string* out) {
     return done > 0;
 }
 
+SceneView::SceneView() = default;
+
 SceneView::~SceneView() { destroy(); }
 
 bool SceneView::create(HINSTANCE instance, HWND parent, const RECT& rect) {
@@ -172,6 +175,9 @@ bool SceneView::create(HINSTANCE instance, HWND parent, const RECT& rect) {
 }
 
 void SceneView::destroy() {
+    // Texturas y buffers de la GPU se van con la ventana (el panel del
+    // Explorador crea y destruye vistas a menudo).
+    m_gpu.reset();
     if (m_image) {
         DeleteObject(m_image);
         m_image = nullptr;
@@ -442,6 +448,7 @@ void SceneView::loadFile(const std::wstring& path) {
     std::string bytes;
     if (!readFileBytes(path, &bytes)) {
         m_mesh = Mesh();
+        ++m_meshVersion;
         m_message = L"No se pudo leer el archivo";
         m_frameValid = false;
         invalidate();
@@ -456,6 +463,7 @@ void SceneView::loadMemory(std::string bytes, const std::wstring& title) {
     const unsigned generation = ++m_generation;
     m_loading = true;
     m_mesh = Mesh();
+    ++m_meshVersion;
     m_plan2d = false;
     m_camera.planView = false;
     m_frameValid = false;
@@ -549,6 +557,7 @@ void SceneView::applyModel(SceneLoadResult* result) {
     m_camera.planView = false;
     if (m_image) {
         m_mesh = Mesh();
+        ++m_meshVersion;
         m_pick.reset();
         if (m_tools) m_tools->clear();
         updateStyle();
@@ -560,6 +569,7 @@ void SceneView::applyModel(SceneLoadResult* result) {
     }
     if (!result->error.empty() || result->mesh.empty()) {
         m_mesh = Mesh();
+        ++m_meshVersion;
         m_pick.reset();
         if (m_tools) m_tools->clear();
         updateStyle();
@@ -570,6 +580,7 @@ void SceneView::applyModel(SceneLoadResult* result) {
         return;
     }
     m_mesh = std::move(result->mesh);
+    ++m_meshVersion;
     m_pick = result->pick;
     if (m_tools) m_tools->clear();
     m_stats = result->stats;
@@ -660,6 +671,10 @@ void SceneView::pickQuality(bool interactive, int* supersample, double* scale) c
 
 void SceneView::render(bool interactive) {
     if (m_width <= 0 || m_height <= 0) return;
+    // Una GPU lenta (WARP en un escritorio remoto o sin controlador) dibuja
+    // siempre a resolucion completa: si un cuadro pasa de 40 ms, al girar se
+    // usa la CPU con su presupuesto y la GPU solo dibuja el cuadro quieto.
+    if (!(interactive && m_gpuMs > 40.0) && renderGpu()) return;
 
     int supersample = 1;
     double scale = 1.0;
@@ -690,6 +705,63 @@ void SceneView::render(bool interactive) {
     m_frameScale = scale;
     m_frameInteractive = interactive;
     m_frameValid = true;
+}
+
+// Con GPU el cuadro sale siempre a resolucion completa y con MSAA, tambien al
+// girar: no hace falta el presupuesto de calidad de la CPU ni la pasada nitida
+// posterior. Devuelve false si la GPU no esta disponible; entonces dibuja la CPU.
+bool SceneView::renderGpu() {
+    if (m_gpuFailed) return false;
+    if (!m_gpu) {
+        if (gpuDisabledByEnvironment()) {
+            m_gpuFailed = true;  // STPVIEWER_NOGPU=1
+            return false;
+        }
+        m_gpu = std::make_unique<GpuRenderer>();
+        if (!m_gpu->init()) {
+            dropGpu();
+            return false;
+        }
+        m_gpuMeshVersion = ~m_meshVersion;  // obliga a subir la malla
+    }
+    if (m_gpuMeshVersion != m_meshVersion) {
+        if (!m_gpu->upload(m_mesh)) {
+            dropGpu();
+            return false;
+        }
+        m_gpuMeshVersion = m_meshVersion;
+        m_gpuMs = 0.0;  // modelo nuevo: su costo se vuelve a medir
+    }
+    // Solo se mide el dibujo: crear el dispositivo, compilar los sombreadores y
+    // subir la malla pasan una vez.
+    LARGE_INTEGER frequency = {}, start = {}, stop = {};
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&start);
+    if (!m_gpu->render(m_camera, m_style, m_width, m_height, &m_frame)) {
+        dropGpu();
+        return false;
+    }
+    QueryPerformanceCounter(&stop);
+    if (frequency.QuadPart > 0) {
+        const double ms = 1000.0 * (stop.QuadPart - start.QuadPart) / frequency.QuadPart;
+        m_gpuMs = m_gpuMs > 0 ? m_gpuMs * 0.6 + ms * 0.4 : ms;
+    }
+    m_frameSupersample = 1;
+    m_frameScale = 1.0;
+    m_frameInteractive = false;
+    m_frameValid = true;
+    return true;
+}
+
+void SceneView::dropGpu() {
+    if (m_gpu) {
+        // Visible con DebugView o un depurador: explica por que se volvio a la CPU.
+        const std::string reason =
+            "stpviewer: render por GPU desactivado: " + m_gpu->lastError() + "\n";
+        OutputDebugStringA(reason.c_str());
+    }
+    m_gpu.reset();
+    m_gpuFailed = true;
 }
 
 void SceneView::requestQualityPass() {

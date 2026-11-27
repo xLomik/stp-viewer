@@ -282,21 +282,22 @@ build.bat
 ```
 
 Ambos dejan el resultado en `dist\`: la DLL, el visor, los scripts de
-instalacion y tres herramientas de apoyo (`steprender`, `thumbtest`,
-`previewtest`).
+instalacion y herramientas de apoyo (`steprender`, `thumbtest`, `previewtest`,
+`gputest`).
 
 ## Como esta hecho
 
 ```
 src/engine     lector ISO 10303-21, geometria, mallado, NURBS, deteccion de planos, medicion y marcas
 src/formats    IGES, DXF, STL, OBJ, PLY y extraccion de vistas previas
-src/render     rasterizador por software (z-buffer, luces, aristas)
+src/render     rasterizador por software (z-buffer, luces, aristas) y render Direct3D 11
 src/shellext   extensiones COM: miniatura y panel de vista previa
 src/export     escritor de PDF
 src/viewer     SceneView (vista 3D interactiva), herramientas de medir y marcar, y el visor
 src/viewer/ui  tema grafito, iconos vectoriales, cinta, barra de estado, panel, cubo de vistas
 src/ui         logica de interfaz sin Windows (distribucion de la cinta, cubo, recientes)
-src/tools      steprender (CLI), thumbbench (mide la miniatura), thumbtest y previewtest (prueban la ruta COM)
+src/tools      steprender (CLI), thumbbench (mide la miniatura), thumbtest y previewtest (prueban la ruta COM),
+               gputest (compara el render por GPU con el de la CPU)
 ```
 
 - **Lector STEP** (`step_file.cpp`): analiza la seccion `DATA` completa,
@@ -333,8 +334,18 @@ src/tools      steprender (CLI), thumbbench (mide la miniatura), thumbtest y pre
   y `WM_NCHITTEST`.
 - **Render** (`renderer.cpp`): rasterizador propio con z-buffer, dos luces en
   espacio de camara, supermuestreo y aristas superpuestas con sesgo de
-  profundidad. Sin GPU: el proceso que genera miniaturas en Windows es de baja
-  prioridad y no conviene abrir contextos graficos ahi.
+  profundidad. Las miniaturas y las exportaciones salen siempre de aqui: el
+  proceso que genera miniaturas en Windows es de baja prioridad y no conviene
+  abrir contextos graficos ahi.
+- **Render por GPU** (`gpu_renderer.cpp`): en el visor y en el panel de vista
+  previa la misma imagen (camara, luces, degradado, aristas con sesgo) se dibuja
+  con Direct3D 11 fuera de pantalla, con 4x MSAA, y se lee de vuelta al mismo
+  framebuffer; textos, marcas, enganches y cubo de vistas se siguen pintando con
+  GDI encima. La malla se sube una vez por modelo, asi que girar piezas de
+  millones de triangulos va fluido. `d3d11.dll` y `d3dcompiler_47.dll` se cargan
+  al ejecutar (WARP si no hay tarjeta); si faltan o el driver falla, el visor
+  vuelve al rasterizador propio el resto de la sesion. `STPVIEWER_NOGPU=1`
+  obliga a usar la CPU.
 
 ## Limitaciones conocidas
 
@@ -438,6 +449,14 @@ wine dist/previewtest.exe dist/StepShellExt.dll pieza.stp
 
 `previewtest` hospeda el manejador igual que el Explorador (`SetWindow`,
 `SetRect`, `DoPreview`), asi que sirve para probar el panel sin registrar nada.
+
+Para comparar el render por GPU con el de la CPU (misma camara que el visor al
+abrir; escribe `salida_cpu.bmp`, `salida_gpu.bmp` y `salida_diff.bmp`, tiempos
+y la diferencia media; sale con error si la GPU falla):
+
+```bash
+wine dist/gputest.exe pieza.stp salida 900 [--persp] [--wire] [--no-edges] [--ss=3]
+```
 
 ## Licencia
 
