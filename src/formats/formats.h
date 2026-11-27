@@ -27,7 +27,8 @@ enum class Format {
 Format detectFormat(const std::string& extensionLowercase, const char* data, std::size_t length);
 
 // Carga cualquier formato reconocido. extensionLowercase incluye el punto
-// (".stp"); puede ir vacia y entonces se deduce del contenido.
+// (".stp"); puede ir vacia y entonces se deduce del contenido. Con la cache
+// de mallas activa (mesh_cache.h) primero busca ahi y despues guarda lo cargado.
 bool loadModel(const char* data, std::size_t length, const std::string& extensionLowercase,
                Mesh* mesh, std::string* error, LoadStats* stats = nullptr,
                double quality = 0.0015, int budgetMs = 0);

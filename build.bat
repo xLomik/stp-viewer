@@ -6,8 +6,13 @@ setlocal
 if not exist build mkdir build
 if not exist dist mkdir dist
 
-set ENGINE=src\export\pdf_writer.cpp src\engine\features.cpp src\engine\freeform.cpp src\engine\parallel.cpp src\engine\markup.cpp src\engine\measure.cpp src\engine\planar.cpp src\engine\step_file.cpp src\engine\step_model.cpp src\engine\surfaces.cpp src\engine\tessellate.cpp src\render\renderer.cpp src\formats\model_loader.cpp src\formats\mesh_formats.cpp src\formats\dxf.cpp src\formats\iges.cpp src\formats\embedded_preview.cpp src\ui\ribbon_layout.cpp src\ui\view_cube_math.cpp src\ui\recent_files.cpp src\ui\thumbnail_warmup.cpp
+set ENGINE=src\export\pdf_writer.cpp src\engine\features.cpp src\engine\freeform.cpp src\engine\parallel.cpp src\engine\markup.cpp src\engine\measure.cpp src\engine\planar.cpp src\engine\step_file.cpp src\engine\step_model.cpp src\engine\surfaces.cpp src\engine\tessellate.cpp src\render\renderer.cpp src\formats\model_loader.cpp src\formats\mesh_cache.cpp src\formats\mesh_formats.cpp src\formats\dxf.cpp src\formats\iges.cpp src\formats\embedded_preview.cpp src\ui\ribbon_layout.cpp src\ui\view_cube_math.cpp src\ui\recent_files.cpp src\ui\thumbnail_warmup.cpp
 set FLAGS=-std=c++17 -O2 -pthread
+rem Marca comun a todos los binarios de esta compilacion: invalida la cache de
+rem mallas de la anterior y deja que el visor y la DLL compartan entradas.
+set STAMP=%DATE%_%TIME%
+set STAMP=%STAMP: =0%
+set FLAGS=%FLAGS% -DSTP_BUILD_STAMP=\"%STAMP%\"
 set VIEWER_UI=src\viewer\ui\theme.cpp src\viewer\ui\icons.cpp src\viewer\ui\commands.cpp src\viewer\ui\tooltip.cpp src\viewer\ui\popup_menu.cpp src\viewer\ui\ribbon.cpp src\viewer\ui\status_bar.cpp src\viewer\ui\side_panel.cpp src\viewer\ui\start_page.cpp src\viewer\ui\view_cube.cpp
 set STATIC=-static -static-libgcc -static-libstdc++
 
@@ -24,7 +29,7 @@ if errorlevel 1 goto :error
 echo [3/3] Herramientas...
 g++ %FLAGS% -o dist\thumbtest.exe src\tools\thumbtest.cpp %STATIC% -lole32 -loleaut32 -luuid -lshlwapi -lgdi32 -luser32
 g++ %FLAGS% -o dist\previewtest.exe src\tools\previewtest.cpp %STATIC% -lole32 -loleaut32 -luuid -lshlwapi -lgdi32 -luser32
-g++ %FLAGS% -o dist\steprender.exe %ENGINE% src\tools\steprender.cpp %STATIC%
+g++ %FLAGS% -o dist\steprender.exe %ENGINE% src\tools\steprender.cpp %STATIC% -lole32
 
 copy /y install\instalar.bat dist\ >nul
 copy /y install\desinstalar.bat dist\ >nul

@@ -1,16 +1,19 @@
 // Pruebas unitarias del motor. Sin dependencias: se compilan y corren con
 //     ./build.sh test
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <random>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -22,6 +25,7 @@
 #include "../src/engine/surfaces.h"
 #include "../src/engine/tessellate.h"
 #include "../src/formats/formats.h"
+#include "../src/formats/mesh_cache.h"
 #include "../src/render/renderer.h"
 #include "../src/ui/recent_files.h"
 #include "../src/ui/ribbon_layout.h"
@@ -1281,6 +1285,531 @@ TEST(features_iges_units) {
     CHECK(loadIgesText(igesCircle(6), &meter));
     CHECK(inch.units == stp::LengthUnit::Inch);
     CHECK(meter.units == stp::LengthUnit::Meter);
+}
+
+// --- Cache de mallas en disco ------------------------------------------------------
+
+namespace {
+
+namespace fs = std::filesystem;
+
+// Carpeta temporal propia de cada prueba: la cache apunta ahi mientras la
+// prueba vive y al salir se apaga y se borra. Guarda cualquier carga, por
+// rapida que sea, para no depender de la velocidad de la maquina.
+class TempCache {
+public:
+    explicit TempCache(const char* name, bool enable = true) {
+        std::random_device random;
+        m_path = fs::temp_directory_path() /
+                 (std::string("stpviewer_cache_") + name + "_" + std::to_string(random()));
+        std::error_code ec;
+        fs::remove_all(m_path, ec);
+        fs::create_directories(m_path, ec);
+        stp::MeshCacheLimits limits;
+        limits.minCostlyLoadMs = 0.0;
+        limits.minOtherLoadMs = 0.0;
+        stp::setMeshCacheLimits(limits);
+        stp::setMeshCacheDir(enable ? m_path.string() : std::string());
+    }
+    ~TempCache() {
+        stp::setMeshCacheDir(std::string());
+        stp::setMeshCacheLimits(stp::MeshCacheLimits());
+        std::error_code ec;
+        fs::remove_all(m_path, ec);
+    }
+    const fs::path& path() const { return m_path; }
+    fs::path entry(const stp::MeshCacheKey& key) const { return m_path / key.fileName(); }
+    // Nombres de todos los archivos de la carpeta, ordenados.
+    std::vector<std::string> files() const {
+        std::vector<std::string> names;
+        std::error_code ec;
+        for (fs::directory_iterator it(m_path, ec), end; !ec && it != end; it.increment(ec)) {
+            names.push_back(it->path().filename().string());
+        }
+        std::sort(names.begin(), names.end());
+        return names;
+    }
+
+private:
+    fs::path m_path;
+};
+
+bool loadBytes(const std::string& bytes, const char* extension, double quality, stp::Mesh* mesh,
+               stp::LoadStats* stats) {
+    std::string error;
+    return stp::loadModel(bytes.data(), bytes.size(), extension, mesh, &error, stats, quality);
+}
+
+void writeBytes(const fs::path& path, const std::string& bytes) {
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+}
+
+bool sameBits(const stp::Vec3& a, const stp::Vec3& b) { return std::memcmp(&a, &b, sizeof a) == 0; }
+bool sameBits(double a, double b) { return std::memcmp(&a, &b, sizeof a) == 0; }
+
+template <class T>
+bool sameBits(const std::vector<T>& a, const std::vector<T>& b) {
+    return a.size() == b.size() &&
+           (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0);
+}
+
+// Las normales se guardan en float: la de la cache tiene que ser exactamente
+// la original redondeada a float (o la misma, si las dos son cargas nuevas).
+bool sameNormal(const stp::Vec3& fresh, const stp::Vec3& other) {
+    const stp::Vec3 rounded(static_cast<float>(fresh.x), static_cast<float>(fresh.y),
+                            static_cast<float>(fresh.z));
+    return sameBits(fresh, other) || sameBits(rounded, other);
+}
+
+// Campo a campo y bit a bit.
+void checkSameMesh(const stp::Mesh& a, const stp::Mesh& b) {
+    CHECK(sameBits(a.positions, b.positions));
+    bool normals = a.normals.size() == b.normals.size();
+    for (std::size_t i = 0; normals && i < a.normals.size(); ++i) {
+        normals = sameNormal(a.normals[i], b.normals[i]);
+    }
+    CHECK(normals);
+    CHECK(a.indices == b.indices);
+    CHECK(sameBits(a.edgeLines, b.edgeLines));
+    CHECK(a.edgeCurve == b.edgeCurve);
+
+    bool texts = a.texts.size() == b.texts.size();
+    for (std::size_t i = 0; texts && i < a.texts.size(); ++i) {
+        const stp::MeshText& x = a.texts[i];
+        const stp::MeshText& y = b.texts[i];
+        texts = x.text == y.text && sameBits(x.position, y.position) &&
+                sameBits(x.direction, y.direction) && sameBits(x.up, y.up) &&
+                sameBits(x.height, y.height) && sameBits(x.widthFactor, y.widthFactor) &&
+                sameBits(x.fitWidth, y.fitWidth) && x.halign == y.halign && x.valign == y.valign;
+    }
+    CHECK(texts);
+
+    bool circles = a.features.circles.size() == b.features.circles.size();
+    for (std::size_t i = 0; circles && i < a.features.circles.size(); ++i) {
+        const stp::CircleFeature& x = a.features.circles[i];
+        const stp::CircleFeature& y = b.features.circles[i];
+        circles = sameBits(x.center, y.center) && sameBits(x.normal, y.normal) &&
+                  sameBits(x.xAxis, y.xAxis) && sameBits(x.radius, y.radius) &&
+                  sameBits(x.startAngle, y.startAngle) && sameBits(x.sweep, y.sweep);
+    }
+    CHECK(circles);
+    bool faces = a.features.faces.size() == b.features.faces.size();
+    for (std::size_t i = 0; faces && i < a.features.faces.size(); ++i) {
+        const stp::FaceFeature& x = a.features.faces[i];
+        const stp::FaceFeature& y = b.features.faces[i];
+        faces = x.firstTriangle == y.firstTriangle && x.triangleCount == y.triangleCount &&
+                x.kind == y.kind && sameBits(x.radius, y.radius) &&
+                sameBits(x.axisOrigin, y.axisOrigin) && sameBits(x.axisDir, y.axisDir);
+    }
+    CHECK(faces);
+    bool contours = a.features.contours.size() == b.features.contours.size();
+    for (std::size_t i = 0; contours && i < a.features.contours.size(); ++i) {
+        const stp::ContourFeature& x = a.features.contours[i];
+        const stp::ContourFeature& y = b.features.contours[i];
+        contours = sameBits(x.points, y.points) && sameBits(x.bulges, y.bulges) &&
+                   sameBits(x.normal, y.normal);
+    }
+    CHECK(contours);
+
+    CHECK(a.units == b.units);
+    CHECK(sameBits(a.bounds.lo, b.bounds.lo) && sameBits(a.bounds.hi, b.bounds.hi));
+    CHECK(a.faces == b.faces && a.facesFailed == b.facesFailed);
+    CHECK(a.facesApproximated == b.facesApproximated && a.solids == b.solids);
+}
+
+void checkSameStats(const stp::LoadStats& a, const stp::LoadStats& b) {
+    CHECK(a.schema == b.schema && a.name == b.name);
+    CHECK(a.solids == b.solids && a.faces == b.faces && a.facesFailed == b.facesFailed);
+    CHECK(a.facesApproximated == b.facesApproximated && a.triangles == b.triangles);
+    CHECK(sameBits(a.deflection, b.deflection) && a.truncated == b.truncated);
+}
+
+// Lo minimo que el resto del programa da por cierto de una malla.
+bool meshIsUsable(const stp::Mesh& m) {
+    for (const std::uint32_t index : m.indices) {
+        if (index >= m.positions.size()) return false;
+    }
+    for (const stp::FaceFeature& f : m.features.faces) {
+        if (std::uint64_t(f.firstTriangle) + f.triangleCount > m.triangleCount()) return false;
+    }
+    return m.normals.size() == m.positions.size() && m.indices.size() % 3 == 0 &&
+           m.edgeCurve.size() * 2 == m.edgeLines.size();
+}
+
+stp::Mesh tinyMesh(double size) {
+    stp::Mesh mesh;
+    mesh.addVertex(stp::Vec3(0, 0, 0), stp::Vec3(0, 0, 1));
+    mesh.addVertex(stp::Vec3(size, 0, 0), stp::Vec3(0, 0, 1));
+    mesh.addVertex(stp::Vec3(0, size, 0), stp::Vec3(0, 0, 1));
+    mesh.addTriangle(0, 1, 2);
+    mesh.addSegment(stp::Vec3(0, 0, 0), stp::Vec3(size, 0, 0));
+    return mesh;
+}
+
+}  // namespace
+
+TEST(mesh_cache_round_trip_is_exact) {
+    TempCache cache("ida_y_vuelta");
+    // STEP con caras medibles, STEP con circulos y cilindros, y un plano DXF
+    // con textos, circulos y contornos: entre los tres pasan todos los campos.
+    struct Sample {
+        const char* path;
+        const char* extension;
+    };
+    for (const Sample& sample : {Sample{"tests/samples/nurbs_redondeos.stp", ".stp"},
+                                 Sample{"tests/samples/placa_agujero.stp", ".stp"},
+                                 Sample{"tests/samples/plano_brida.dxf", ".dxf"}}) {
+        const std::string bytes = readText(sample.path);
+        const stp::MeshCacheCounters start = stp::meshCacheStats();
+        stp::Mesh fresh, cached;
+        stp::LoadStats freshStats, cachedStats;
+        CHECK(loadBytes(bytes, sample.extension, 0.0008, &fresh, &freshStats));
+        const stp::MeshCacheCounters miss = stp::meshCacheStats();
+        CHECK(miss.misses == start.misses + 1 && miss.writes == start.writes + 1);
+        CHECK(miss.hits == start.hits);
+        CHECK(loadBytes(bytes, sample.extension, 0.0008, &cached, &cachedStats));
+        CHECK(stp::meshCacheStats().hits == miss.hits + 1);
+        checkSameMesh(fresh, cached);
+        checkSameStats(freshStats, cachedStats);
+    }
+    CHECK(cache.files().size() == 3);
+
+    // Que la comparacion de verdad haya pasado por cada clase de dato.
+    stp::Mesh step, drawing;
+    CHECK(loadBytes(readText("tests/samples/placa_agujero.stp"), ".stp", 0.0008, &step, nullptr));
+    CHECK(loadBytes(readText("tests/samples/plano_brida.dxf"), ".dxf", 0.0008, &drawing, nullptr));
+    CHECK(!step.features.faces.empty() && !step.features.circles.empty());
+    CHECK(!drawing.texts.empty() && !drawing.features.contours.empty());
+}
+
+TEST(mesh_cache_second_load_is_a_hit) {
+    TempCache cache("acierto");
+    const std::string bytes = readText("tests/samples/nurbs_redondeos.stp");
+    const stp::MeshCacheKey key = stp::makeMeshCacheKey(bytes.data(), bytes.size(), ".stp", 0.0008);
+    CHECK(cache.files().empty());
+
+    auto timed = [&](stp::Mesh* mesh, stp::LoadStats* stats) {
+        const auto start = std::chrono::steady_clock::now();
+        CHECK(loadBytes(bytes, ".stp", 0.0008, mesh, stats));
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        return std::chrono::duration<double, std::milli>(elapsed).count();
+    };
+    stp::Mesh first, second, third;
+    stp::LoadStats firstStats;
+    const double freshMs = timed(&first, &firstStats);
+    CHECK(cache.files() == std::vector<std::string>{key.fileName()});
+
+    const stp::MeshCacheCounters before = stp::meshCacheStats();
+    const double hitMs = timed(&second, nullptr);  // sin stats tambien acierta
+    stp::LoadStats thirdStats;
+    timed(&third, &thirdStats);
+    const stp::MeshCacheCounters after = stp::meshCacheStats();
+    CHECK(after.hits == before.hits + 2);
+    CHECK(after.misses == before.misses && after.writes == before.writes);
+    CHECK(hitMs < freshMs);
+    CHECK(second.triangleCount() == first.triangleCount());
+    checkSameStats(firstStats, thirdStats);
+    CHECK(cache.files().size() == 1);
+}
+
+TEST(mesh_cache_thumbnail_reuses_viewer_entry) {
+    TempCache cache("miniatura");
+    const std::string bytes = readText("tests/samples/nurbs_redondeos.stp");
+    stp::Mesh viewer, thumb, coarse, fine;
+    stp::LoadStats viewerStats, thumbStats;
+    CHECK(loadBytes(bytes, ".stp", 0.0008, &viewer, &viewerStats));
+    const stp::MeshCacheCounters before = stp::meshCacheStats();
+    // Una miniatura acepta la malla mas fina del visor y no guarda otra.
+    CHECK(loadBytes(bytes, ".stp", 0.0025, &thumb, &thumbStats));
+    CHECK(stp::meshCacheStats().hits == before.hits + 1);
+    CHECK(stp::meshCacheStats().writes == before.writes);
+    checkSameMesh(viewer, thumb);
+    checkSameStats(viewerStats, thumbStats);
+    CHECK(cache.files().size() == 1);
+
+    // Al reves no: el visor no se conforma con la malla gruesa de una miniatura.
+    TempCache other("miniatura_primero");
+    CHECK(loadBytes(bytes, ".stp", 0.0025, &coarse, nullptr));
+    const stp::MeshCacheCounters mid = stp::meshCacheStats();
+    CHECK(loadBytes(bytes, ".stp", 0.0008, &fine, nullptr));
+    CHECK(stp::meshCacheStats().hits == mid.hits);
+    CHECK(other.files().size() == 2);
+    CHECK(fine.triangleCount() > coarse.triangleCount());
+}
+
+TEST(mesh_cache_corrupt_entry_is_replaced) {
+    TempCache cache("danada");
+    const std::string bytes = readText("tests/samples/nurbs_redondeos.stp");
+    const stp::MeshCacheKey key = stp::makeMeshCacheKey(bytes.data(), bytes.size(), ".stp", 0.0008);
+    stp::Mesh fresh;
+    stp::LoadStats freshStats;
+    CHECK(loadBytes(bytes, ".stp", 0.0008, &fresh, &freshStats));
+    const std::string path = cache.entry(key).string();
+    const std::string good = readText(path.c_str());
+    CHECK(good.size() > 1000);
+    if (good.size() <= 1000) return;
+
+    auto damaged = [&](const std::string& content, const char* what) {
+        writeBytes(path, content);
+        const stp::MeshCacheCounters before = stp::meshCacheStats();
+        stp::Mesh mesh;
+        stp::LoadStats stats;
+        CHECK(loadBytes(bytes, ".stp", 0.0008, &mesh, &stats));
+        const stp::MeshCacheCounters after = stp::meshCacheStats();
+        if (after.rejected != before.rejected + 1 || after.hits != before.hits) {
+            std::printf("    entrada %s no se rechazo\n", what);
+        }
+        CHECK(after.rejected == before.rejected + 1 && after.hits == before.hits);
+        checkSameMesh(fresh, mesh);
+        checkSameStats(freshStats, stats);
+        CHECK(readText(path.c_str()) == good);  // la carga completa la reemplazo
+    };
+    damaged(good.substr(0, good.size() / 2), "truncada");
+    damaged(good.substr(0, good.size() - 1), "sin el ultimo byte");
+    std::string flipped = good;
+    for (std::size_t i = 0; i < 16; ++i) flipped[good.size() / 2 + i] ^= 0x5A;
+    damaged(flipped, "con bytes cambiados");
+    std::string oldVersion = good;
+    oldVersion[8] ^= 1;  // version del formato
+    damaged(oldVersion, "de otra version");
+    damaged(std::string(), "vacia");
+    damaged(std::string(good.size(), '\0'), "en ceros");
+    damaged(good + "x", "con un byte de mas");
+
+    // Corrupta sin carga posible: el archivo danado igual desaparece.
+    writeBytes(path, good.substr(0, 100));
+    stp::Mesh none;
+    CHECK(!stp::readMeshCache(key, &none, nullptr));
+    CHECK(none.empty());
+    CHECK(!fs::exists(path));
+}
+
+TEST(mesh_cache_rejects_inconsistent_payloads) {
+    // Bytes con la suma correcta pero contenido imposible: indices fuera de
+    // la malla, cantidades que no cuadran. Se decodifica sin revisar la suma
+    // para ejercitar las validaciones de la carga.
+    for (const char* name : {"tests/samples/placa_agujero.stp", "tests/samples/plano_brida.dxf"}) {
+        const std::string bytes = readText(name);
+        const char* extension = std::strrchr(name, '.');
+        stp::Mesh mesh;
+        stp::LoadStats stats;
+        CHECK(loadBytes(bytes, extension, 0.0008, &mesh, &stats));
+        const stp::MeshCacheKey key =
+            stp::makeMeshCacheKey(bytes.data(), bytes.size(), extension, 0.0008);
+        const std::string good = stp::encodeMeshCacheEntry(key, mesh, stats);
+        stp::Mesh out;
+        CHECK(stp::decodeMeshCacheEntry(key, good.data(), good.size(), &out, nullptr));
+        checkSameMesh(mesh, out);
+
+        stp::MeshCacheKey otherKey = key;
+        otherKey.quality = 0.0025;
+        CHECK(!stp::decodeMeshCacheEntry(otherKey, good.data(), good.size(), &out, nullptr));
+
+        auto rejected = [&](const stp::Mesh& bad) {
+            const std::string entry = stp::encodeMeshCacheEntry(key, bad, stats);
+            stp::Mesh result;
+            const char* data = entry.data();
+            return !stp::decodeMeshCacheEntry(key, data, entry.size(), &result, nullptr, false) &&
+                   !stp::decodeMeshCacheEntry(key, data, entry.size(), &result, nullptr, true) &&
+                   result.empty();
+        };
+        stp::Mesh bad = mesh;
+        if (!bad.indices.empty()) {
+            bad.indices.back() = static_cast<std::uint32_t>(bad.positions.size());
+            CHECK(rejected(bad));
+            bad = mesh;
+            bad.indices.pop_back();
+            CHECK(rejected(bad));
+            bad = mesh;
+            bad.normals.pop_back();
+            CHECK(rejected(bad));
+        }
+        bad = mesh;
+        bad.edgeCurve.pop_back();
+        CHECK(rejected(bad));
+        bad = mesh;
+        bad.edgeCurve.front() = 7;
+        CHECK(rejected(bad));
+        if (!mesh.features.faces.empty()) {
+            bad = mesh;
+            bad.features.faces.back().triangleCount += 1;
+            CHECK(rejected(bad));
+            bad = mesh;
+            bad.features.faces.back().firstTriangle = 0xFFFFFFF0u;
+            CHECK(rejected(bad));
+        }
+
+        // Mil y pico de danos al azar: nunca se cae, nunca pide memoria de mas
+        // y lo que acepta sigue siendo una malla usable.
+        std::mt19937 random(12345);
+        for (int i = 0; i < 1500; ++i) {
+            std::string entry = good;
+            switch (random() % 3) {
+                case 0:
+                    entry.resize(random() % entry.size());
+                    break;
+                case 1:
+                    for (int k = 0; k < 4; ++k) {
+                        entry[random() % entry.size()] = static_cast<char>(random());
+                    }
+                    break;
+                default: {
+                    const std::uint64_t huge = 0xFFFFFFFFFFFFFFFFull >> (random() % 40);
+                    std::memcpy(&entry[random() % (entry.size() - 8)], &huge, sizeof huge);
+                    break;
+                }
+            }
+            stp::Mesh result;
+            stp::LoadStats resultStats;
+            if (stp::decodeMeshCacheEntry(key, entry.data(), entry.size(), &result, &resultStats,
+                                          false)) {
+                CHECK(meshIsUsable(result));
+            }
+        }
+    }
+
+    // writeMeshCache no guarda una malla inconsistente.
+    TempCache cache("inconsistente");
+    stp::Mesh bad = tinyMesh(1.0);
+    bad.indices[2] = 9;
+    const stp::MeshCacheKey key = stp::makeMeshCacheKey("abc", 3, ".stl", 0.0);
+    CHECK(!stp::writeMeshCache(key, bad, stp::LoadStats()));
+    CHECK(cache.files().empty());
+}
+
+TEST(mesh_cache_key_depends_on_content_quality_and_extension) {
+    const std::string bytes = readText("tests/samples/caja.stp");
+    auto name = [](const std::string& data, const char* extension, double quality) {
+        return stp::makeMeshCacheKey(data.data(), data.size(), extension, quality).fileName();
+    };
+    const std::string base = name(bytes, ".stp", 0.0008);
+    CHECK(base.size() == 21 && base.compare(16, 5, ".mesh") == 0);
+    CHECK(name(bytes, ".stp", 0.0008) == base);
+    CHECK(name(bytes, ".stp", 0.0025) != base);
+    CHECK(name(bytes, ".stp", std::nextafter(0.0008, 1.0)) != base);  // la calidad cuenta bit a bit
+    CHECK(name(bytes, ".step", 0.0008) != base);
+    std::string changed = bytes;
+    changed[changed.size() / 2] ^= 1;
+    CHECK(name(changed, ".stp", 0.0008) != base);
+    CHECK(name(bytes + " ", ".stp", 0.0008) != base);
+
+    // Es XXH64: vectores conocidos.
+    CHECK(stp::hashBytes("", 0) == 0xEF46DB3751D8E999ull);
+    CHECK(stp::hashBytes("abc", 3) == 0x44BC2CF5AD770999ull);
+    const char* phrase = "Nobody inspects the spammish repetition";
+    CHECK(stp::hashBytes(phrase, std::strlen(phrase)) == 0xFBCEA83C8A378BF1ull);
+
+    // Y es rapido: un STEP de 32 MB se reconoce en unos pocos ms.
+    std::string big(32u << 20, '\0');
+    std::uint32_t state = 1;
+    for (char& c : big) c = static_cast<char>((state = state * 1664525u + 1013904223u) >> 24);
+    const auto start = std::chrono::steady_clock::now();
+    const std::uint64_t hash = stp::hashBytes(big.data(), big.size());
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    const double ms = std::chrono::duration<double, std::milli>(elapsed).count();
+    CHECK(hash != 0);
+    if (ms >= 50.0) std::printf("    hash de 32 MB: %.1f ms\n", ms);
+    CHECK(ms < 50.0);
+}
+
+TEST(mesh_cache_disabled_writes_nothing) {
+    TempCache cache("apagada", false);
+    CHECK(!stp::meshCacheEnabled());
+    const std::string bytes = readText("tests/samples/nurbs_redondeos.stp");
+    const stp::MeshCacheCounters before = stp::meshCacheStats();
+    for (int i = 0; i < 2; ++i) {
+        stp::Mesh mesh;
+        CHECK(loadBytes(bytes, ".stp", 0.0008, &mesh, nullptr));
+    }
+    const stp::MeshCacheKey key = stp::makeMeshCacheKey(bytes.data(), bytes.size(), ".stp", 0.0008);
+    CHECK(!stp::writeMeshCache(key, tinyMesh(1.0), stp::LoadStats()));
+    const stp::MeshCacheCounters after = stp::meshCacheStats();
+    CHECK(after.hits == before.hits && after.misses == before.misses);
+    CHECK(after.writes == before.writes);
+    CHECK(cache.files().empty());
+#ifndef _WIN32
+    CHECK(stp::defaultMeshCacheDir().empty());  // fuera de Windows no hay carpeta por defecto
+#endif
+}
+
+TEST(mesh_cache_evicts_least_recently_used) {
+    TempCache cache("lru");
+    stp::MeshCacheLimits limits = stp::meshCacheLimits();
+    limits.maxFiles = 2;
+    stp::setMeshCacheLimits(limits);
+    const stp::Mesh mesh = tinyMesh(1.0);
+    auto key = [](const char* extension) {
+        return stp::makeMeshCacheKey("contenido", 9, extension, 0.0);
+    };
+    auto age = [&](const char* extension, int hours) {
+        fs::last_write_time(cache.entry(key(extension)),
+                            fs::file_time_type::clock::now() - std::chrono::hours(hours));
+    };
+    const stp::MeshCacheCounters before = stp::meshCacheStats();
+    CHECK(stp::writeMeshCache(key(".a"), mesh, stp::LoadStats()));
+    age(".a", 3);
+    CHECK(stp::writeMeshCache(key(".b"), mesh, stp::LoadStats()));
+    age(".b", 2);
+    // Leer ".a" la renueva: la que sobra ahora es ".b".
+    stp::Mesh hit;
+    CHECK(stp::readMeshCache(key(".a"), &hit, nullptr));
+    CHECK(stp::writeMeshCache(key(".c"), mesh, stp::LoadStats()));
+    CHECK(fs::exists(cache.entry(key(".a"))));
+    CHECK(!fs::exists(cache.entry(key(".b"))));
+    CHECK(fs::exists(cache.entry(key(".c"))));
+    CHECK(stp::meshCacheStats().evicted == before.evicted + 1);
+
+    // Limite por tamano: caben cuatro entradas.
+    const std::uint64_t entryBytes = fs::file_size(cache.entry(key(".a")));
+    limits.maxFiles = 400;
+    limits.maxBytes = 4 * entryBytes;
+    stp::setMeshCacheLimits(limits);
+    for (const char* extension : {".d", ".e", ".f", ".g"}) {
+        CHECK(stp::writeMeshCache(key(extension), mesh, stp::LoadStats()));
+    }
+    CHECK(cache.files().size() == 4);
+    CHECK(fs::exists(cache.entry(key(".g"))));
+
+    // Temporales de un proceso que murio: se borran los viejos, no los recientes.
+    const fs::path stale = cache.path() / "0000000000000000.mesh.1-2-3.tmp";
+    const fs::path recent = cache.path() / "0000000000000000.mesh.4-5-6.tmp";
+    writeBytes(stale, "x");
+    writeBytes(recent, "x");
+    fs::last_write_time(stale, fs::file_time_type::clock::now() - std::chrono::hours(1));
+    CHECK(stp::writeMeshCache(key(".h"), mesh, stp::LoadStats()));
+    CHECK(!fs::exists(stale));
+    CHECK(fs::exists(recent));
+}
+
+TEST(mesh_cache_concurrent_loads_share_one_entry) {
+    // Como varias miniaturas del mismo archivo a la vez en un dllhost: todas
+    // cargan bien y queda una sola entrada, sin temporales sueltos.
+    const std::string bytes = readText("tests/samples/nurbs_redondeos.stp");
+    stp::Mesh reference;
+    CHECK(loadBytes(bytes, ".stp", 0.0008, &reference, nullptr));  // cache apagada
+    TempCache cache("hilos");
+
+    std::atomic<int> failures{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 6; ++t) {
+        threads.emplace_back([&]() {
+            for (int i = 0; i < 4; ++i) {
+                stp::Mesh mesh;
+                std::string error;
+                const bool ok = stp::loadModel(bytes.data(), bytes.size(), ".stp", &mesh, &error,
+                                               nullptr, 0.0008);
+                if (!ok || !sameBits(mesh.positions, reference.positions) ||
+                    mesh.indices != reference.indices) {
+                    ++failures;
+                }
+            }
+        });
+    }
+    for (std::thread& thread : threads) thread.join();
+    CHECK(failures.load() == 0);
+    const stp::MeshCacheKey key = stp::makeMeshCacheKey(bytes.data(), bytes.size(), ".stp", 0.0008);
+    CHECK(cache.files() == std::vector<std::string>{key.fileName()});
 }
 
 // --- Planaridad ----------------------------------------------------------------
