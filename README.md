@@ -374,10 +374,16 @@ src/tools      steprender (CLI), thumbbench (mide la miniatura), thumbtest y pre
 
 ## Rendimiento
 
-Pensado para equipos modestos: todo el dibujo es por software y el reparto de
-trabajo se ajusta solo.
+Pensado para equipos modestos: el visor y el panel dibujan con la tarjeta
+grafica cuando la hay, y si no (o en miniaturas y exportaciones) con el
+rasterizador propio, que ajusta solo su calidad.
 
-**Render.** Los vertices se transforman y se sombrean una sola vez, la
+**Render por GPU.** Siempre a resolucion completa y con 4x MSAA, tambien al
+girar. Si la tarjeta resulta lenta (WARP en un escritorio remoto o sin
+controlador: mas de 40 ms por cuadro), mientras se gira dibuja la CPU, que si
+puede bajar la resolucion, y la GPU dibuja el cuadro quieto.
+
+**Render por software.** Los vertices se transforman y se sombrean una sola vez, la
 rasterizacion va en `float` con funciones de borde incrementales, y la pantalla
 se reparte en bandas entre los nucleos disponibles. Medido con una pieza de
 27000 triangulos a 900x900:
