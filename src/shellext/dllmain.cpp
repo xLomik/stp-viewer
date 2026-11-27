@@ -1,11 +1,13 @@
 #include <windows.h>
 #include <shlobj.h>
 
+#include <mutex>
 #include <new>
 #include <string>
 #include <vector>
 
 #include "shellext.h"
+#include "../formats/mesh_cache.h"
 #include "../ui/thumbnail_warmup.h"
 
 HMODULE g_shellExtModule = nullptr;
@@ -167,6 +169,12 @@ STDAPI DllGetClassObject(REFCLSID clsid, REFIID riid, void** ppv) {
     HMODULE pinned = nullptr;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
                        reinterpret_cast<LPCWSTR>(&DllGetClassObject), &pinned);
+
+    // Miniaturas y panel de vista previa comparten la cache de mallas del visor
+    // (STPVIEWER_NOCACHE la apaga). Aqui y no en DllMain: SHGetKnownFolderPath
+    // no se puede llamar con el cargador bloqueado.
+    static std::once_flag cacheOnce;
+    std::call_once(cacheOnce, [] { stp::setMeshCacheDir(stp::defaultMeshCacheDir()); });
 
     ClassFactory* factory = new (std::nothrow) ClassFactory(preview);
     if (!factory) return E_OUTOFMEMORY;

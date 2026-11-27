@@ -38,6 +38,9 @@ reg delete "HKCU\Software\Classes\Applications\stpviewer.exe" /f >nul 2>&1
 reg delete "HKCU\Software\Classes\Directory\shell\stpviewer.miniaturas" /f >nul 2>&1
 reg delete "HKCU\Software\Classes\Directory\Background\shell\stpviewer.miniaturas" /f >nul 2>&1
 del /f /q "%LOCALAPPDATA%\Microsoft\Windows\Explorer\thumbcache_*.db" >nul 2>&1
+rem Cache de mallas del visor y de las miniaturas (se rehace sola si se reinstala).
+rd /s /q "%LOCALAPPDATA%\stp-viewer\cache" >nul 2>&1
+rd "%LOCALAPPDATA%\stp-viewer" >nul 2>&1
 start explorer.exe
 
 echo.

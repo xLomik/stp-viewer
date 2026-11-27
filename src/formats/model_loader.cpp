@@ -1,8 +1,10 @@
 // Punto unico de entrada: elige el lector segun la extension o el contenido.
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 
 #include "formats.h"
+#include "mesh_cache.h"
 
 namespace stp {
 namespace {
@@ -22,6 +24,34 @@ bool extensionIs(const std::string& extension, std::initializer_list<const char*
         if (extension == option) return true;
     }
     return false;
+}
+
+// Calidad del visor. Una malla asi de fina tambien sirve para una miniatura.
+constexpr double kViewerQuality = 0.0008;
+
+bool loadFormat(Format format, const char* data, std::size_t length, Mesh* mesh,
+                std::string* error, LoadStats* stats, double quality, int budgetMs) {
+    switch (format) {
+        case Format::Step:
+            return loadStepMemory(data, length, mesh, error, stats, quality, budgetMs);
+        case Format::Iges:
+            return loadIges(data, length, mesh, error, stats, quality, budgetMs);
+        case Format::Dxf:
+            return loadDxf(data, length, mesh, error, stats, budgetMs);
+        case Format::Stl:
+            return loadStl(data, length, mesh, error);
+        case Format::Obj:
+            return loadObj(data, length, mesh, error);
+        case Format::Ply:
+            return loadPly(data, length, mesh, error);
+        case Format::Preview:
+            if (error) *error = "formato propietario: solo se puede mostrar su vista previa";
+            return false;
+        case Format::Unknown:
+        default:
+            if (error) *error = "formato no reconocido";
+            return false;
+    }
 }
 
 }  // namespace
@@ -56,27 +86,39 @@ bool loadModel(const char* data, std::size_t length, const std::string& extensio
         return false;
     }
 
-    switch (detectFormat(extension, data, length)) {
-        case Format::Step:
-            return loadStepMemory(data, length, mesh, error, stats, quality, budgetMs);
-        case Format::Iges:
-            return loadIges(data, length, mesh, error, stats, quality, budgetMs);
-        case Format::Dxf:
-            return loadDxf(data, length, mesh, error, stats, budgetMs);
-        case Format::Stl:
-            return loadStl(data, length, mesh, error);
-        case Format::Obj:
-            return loadObj(data, length, mesh, error);
-        case Format::Ply:
-            return loadPly(data, length, mesh, error);
-        case Format::Preview:
-            if (error) *error = "formato propietario: solo se puede mostrar su vista previa";
-            return false;
-        case Format::Unknown:
-        default:
-            if (error) *error = "formato no reconocido";
-            return false;
+    const Format format = detectFormat(extension, data, length);
+    if (format == Format::Preview || format == Format::Unknown || !meshCacheEnabled()) {
+        return loadFormat(format, data, length, mesh, error, stats, quality, budgetMs);
     }
+
+    // Cache en disco (mesh_cache.h). Solo STEP e IGES dependen de la calidad;
+    // en los demas una misma entrada sirve al visor y a las miniaturas.
+    const bool costly = format == Format::Step || format == Format::Iges;
+    const MeshCacheKey key = makeMeshCacheKey(data, length, extension, costly ? quality : 0.0);
+    LoadStats cachedStats;
+    if (readMeshCache(key, mesh, stats ? stats : &cachedStats)) return true;
+    if (costly && quality > kViewerQuality) {
+        MeshCacheKey finer = key;
+        finer.quality = kViewerQuality;
+        if (readMeshCache(finer, mesh, stats ? stats : &cachedStats)) return true;
+    }
+
+    // La entrada guarda LoadStats completo aunque el que llama no lo pida.
+    LoadStats fresh;
+    const auto start = std::chrono::steady_clock::now();
+    const bool ok = loadFormat(format, data, length, mesh, error, &fresh, quality, budgetMs);
+    const double ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    if (stats) *stats = fresh;
+
+    // Una carga cortada por tiempo no se guarda: la proxima, con mas plazo,
+    // puede terminar. Las que salen rapido tampoco: no vale la pena el archivo.
+    const MeshCacheLimits limits = meshCacheLimits();
+    if (ok && !mesh->empty() && !fresh.truncated &&
+        ms >= (costly ? limits.minCostlyLoadMs : limits.minOtherLoadMs)) {
+        writeMeshCache(key, *mesh, fresh);
+    }
+    return ok;
 }
 
 }  // namespace stp
