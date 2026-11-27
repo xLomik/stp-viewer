@@ -18,12 +18,15 @@ namespace stp {
 
 struct SceneLoadChannel;
 struct SceneLoadResult;
+class GpuRenderer;
 
 class SceneView : public MarkupHost {
 public:
     // La clase de ventana la registra el propio componente.
     static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
 
+    // Fuera de linea: GpuRenderer solo esta completo en scene_view.cpp.
+    SceneView();
     ~SceneView();
 
     // Crea la ventana hija dentro de parent. Devuelve false si falla.
@@ -124,6 +127,8 @@ private:
 
     void onPaint();
     void render(bool interactive);
+    bool renderGpu();
+    void dropGpu();
     void pickQuality(bool interactive, int* supersample, double* scale) const;
     void drawOverlay(HDC dc);
     void drawTriad(HDC dc);
@@ -144,6 +149,8 @@ private:
     int m_height = 0;
 
     Mesh m_mesh;
+    // Sube con cada cambio de m_mesh: la GPU vuelve a subir la malla solo entonces.
+    unsigned m_meshVersion = 0;
     LoadStats m_stats;
     // Dibujo 2D: se mira de frente al plano y se navega como en un CAD.
     PlanarInfo m_planar;
@@ -158,6 +165,12 @@ private:
     // Coste medido por muestra: permite elegir calidad segun la maquina en vez
     // de fijar una que va bien solo en equipos rapidos.
     double m_msPerSample = 0.0;
+    // Render por GPU (Direct3D 11): se crea con el primer cuadro. Si algo falla
+    // (sin d3d11, sin compilador de shaders, dispositivo perdido) el resto de la
+    // sesion dibuja la CPU.
+    std::unique_ptr<GpuRenderer> m_gpu;
+    unsigned m_gpuMeshVersion = 0;
+    bool m_gpuFailed = false;
     bool m_compact = false;
     bool m_hostColors = false;
     COLORREF m_hostBackground = RGB(0, 0, 0);
