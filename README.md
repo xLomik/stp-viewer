@@ -383,6 +383,17 @@ no termina de abrir. Medido con una placa de 1600 agujeros (8,3 MB): 2 min 42 s
 antes de acotar el puenteo de agujeros, 3,7 s ahora. Una placa de 400 agujeros
 tarda 0,9 s y un soporte normal 0,3 s.
 
+**Cache de mallas.** La malla terminada se guarda en
+`%LOCALAPPDATA%\stp-viewer\cache`, con el contenido del archivo como clave (no
+la ruta): abrir otra vez el mismo modelo, sea en el visor, en el panel o como
+miniatura, se salta la lectura y el mallado. Un ensamble de 32 MB (377 000
+triangulos) pasa de 1,4 s a unos 20 ms. Solo se guardan cargas completas que
+costaron al menos 100 ms (150 ms fuera de STEP e IGES); una miniatura aprovecha
+la malla mas fina del visor; la carpeta no pasa de 1 GB ni de 400 archivos (se
+borra lo usado hace mas tiempo) y cada version nueva ignora las entradas de la
+anterior. Borrarla es seguro. Para apagarla, la variable de entorno
+`STPVIEWER_NOCACHE=1` (las miniaturas la ven despues de reiniciar el Explorador).
+
 ## Pruebas
 
 ```bash
@@ -397,7 +408,8 @@ python3 tests/make_dxf_samples.py tests/samples  # planos DXF (pip install ezdxf
 bloques, cotas, capas, espacio papel, textos y codificaciones), la deteccion de
 planos y la camara 2D, el enganche a objetos (cuadrantes de la ranura de
 `plano_brida.dxf`, intersecciones, extension, perpendicular, tangente, orden de
-`Tab` y rendimiento con todos los modos), Orto y Polar, medidas y marcas, el PDF
+`Tab` y rendimiento con todos los modos), Orto y Polar, medidas y marcas, el PDF,
+la cache de mallas (ida y vuelta exacta, entradas danadas, limites, hilos)
 y la logica pura de la interfaz (distribucion de la cinta, cubo de vistas,
 recientes); corre tambien en cada push. `plano_brida.dxf` es un plano
 con todo lo anterior y `pieza_3d.dxf` una caja de `3DFACE` que tiene que seguir

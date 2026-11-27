@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "../export/pdf_writer.h"
+#include "../formats/mesh_cache.h"
 #include "../ui/recent_files.h"
 #include "export.h"
 #include "scene_view.h"
@@ -913,6 +914,9 @@ int shortcutCommand(const MSG& msg) {
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int showCmd) {
     SetProcessDPIAware();
+    // Cache de mallas en %LOCALAPPDATA%: abrir de nuevo un modelo es casi
+    // instantaneo. STPVIEWER_NOCACHE la apaga.
+    stp::setMeshCacheDir(stp::defaultMeshCacheDir());
 
     WNDCLASSEXW cls = {};
     cls.cbSize = sizeof(cls);
